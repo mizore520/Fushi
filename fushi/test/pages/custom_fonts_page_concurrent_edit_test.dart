@@ -20,6 +20,7 @@ import 'package:fushi/src/reader/reader_settings.dart';
 import 'package:fushi_core/fushi_core.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../helpers/pump_real_until.dart';
 import '../helpers/shortcut_scope.dart';
 import '../helpers/test_platform_services.dart';
 
@@ -64,14 +65,15 @@ void main() {
     if (dir.existsSync()) dir.deleteSync(recursive: true);
   });
 
-  Future<void> settle(WidgetTester tester) async {
-    for (int i = 0; i < 10; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+  /// 等 [finder] 出现（或 [gone]：消失）；minRounds 留给入场动效走完再点。
+  Future<void> shown(WidgetTester tester, Finder finder, {bool gone = false}) =>
+      pumpRealUntil(
+        tester,
+        () => finder.evaluate().isEmpty == gone,
+        what: '$finder ${gone ? '消失' : '出现'}',
+        pumpStep: const Duration(milliseconds: 100),
+        minRounds: 10,
       );
-      await tester.pump(const Duration(milliseconds: 100));
-    }
-  }
 
   Future<void> openPage(WidgetTester tester) async {
     tester.view.devicePixelRatio = 1;
@@ -88,12 +90,39 @@ void main() {
         ),
       ),
     );
-    await settle(tester);
   }
 
   Finder card(String name) => find.byWidgetPredicate(
     (Widget w) => w is FontSpecimenCard && w.entry.name == name,
   );
+
+  final Finder dictionaryTarget = find.byKey(
+    const ValueKey<String>('font-detail-target-dictionary'),
+  );
+
+  /// 在页面里给 Alpha 打开词典用途，等写穿到目录；返回那时的目录。
+  Future<List<CustomFontCatalogRow>> enableAlphaForDictionary(
+    WidgetTester tester,
+  ) async {
+    await tester.tap(card('Alpha'));
+    await shown(tester, dictionaryTarget);
+    await tester.tap(dictionaryTarget);
+    List<CustomFontCatalogRow> rows = <CustomFontCatalogRow>[];
+    await pumpRealUntilAsync(
+      tester,
+      () async {
+        rows = (await tester.runAsync(library.list))!;
+        return rows.any(
+          (CustomFontCatalogRow r) =>
+              r.name == 'Alpha' &&
+              r.targetEnabled[FontTarget.dictionary] == true,
+        );
+      },
+      what: '词典用途写穿到目录',
+      pumpStep: const Duration(milliseconds: 100),
+    );
+    return rows;
+  }
 
   testWidgets('开着字体库页时后台加进来的字体：马上显示，页面再改也不抹掉它', (WidgetTester tester) async {
     await tester.runAsync(
@@ -103,7 +132,7 @@ void main() {
       ),
     );
     await openPage(tester);
-    expect(card('Alpha'), findsOneWidget);
+    await shown(tester, card('Alpha'));
 
     // 后台下载落库。
     await tester.runAsync(
@@ -112,21 +141,14 @@ void main() {
         targets: <FontTarget>{FontTarget.body},
       ),
     );
-    await settle(tester);
+    await shown(tester, card('Beta'));
 
     // 页面里切一次用途。
-    await tester.tap(card('Alpha'));
-    await settle(tester);
-    await tester.tap(
-      find.byKey(const ValueKey<String>('font-detail-target-dictionary')),
-    );
-    await settle(tester);
-
     final Map<String, CustomFontCatalogRow> rows =
         <String, CustomFontCatalogRow>{
-          for (final CustomFontCatalogRow row in (await tester.runAsync(
-            library.list,
-          ))!)
+          for (final CustomFontCatalogRow row in await enableAlphaForDictionary(
+            tester,
+          ))
             row.name: row,
         };
     expect(rows.keys, <String>['Alpha', 'Beta']);
@@ -145,22 +167,16 @@ void main() {
       );
     }
     await openPage(tester);
+    await shown(tester, card('Beta'));
     final List<CustomFontCatalogRow> before = (await tester.runAsync(
       library.list,
     ))!;
     await tester.runAsync(() => library.remove(before.last.id!));
-    await settle(tester);
-    expect(card('Beta'), findsNothing);
+    await shown(tester, card('Beta'), gone: true);
 
-    await tester.tap(card('Alpha'));
-    await settle(tester);
-    await tester.tap(
-      find.byKey(const ValueKey<String>('font-detail-target-dictionary')),
+    final List<CustomFontCatalogRow> after = await enableAlphaForDictionary(
+      tester,
     );
-    await settle(tester);
-    final List<CustomFontCatalogRow> after = (await tester.runAsync(
-      library.list,
-    ))!;
     expect(after.map((CustomFontCatalogRow r) => r.name), <String>['Alpha']);
   });
 }
