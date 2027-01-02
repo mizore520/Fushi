@@ -123,31 +123,43 @@ Future<Map<String, Object?>> _timing(
   );
 }
 
-/// 整段和前后两半各测一次偏移：整段偏 = 平移就能修；两半不一样 = 帧率或版本不对。
+/// 先测整段和前半的偏移，再看按前半平移之后、后半还差多少：整段偏 = 平移就能修；平移后
+/// 后半还差 = 帧率或版本不对。
 Map<String, Object?> subtitleTimingVerdict(
   List<double> audio,
   List<double> lines,
 ) {
   final int n = math.min(audio.length, lines.length);
-  SubtitleAutoAlignResult measure(int from, int to) =>
-      bestOffsetMsByCrossCorrelation(
-        audio.sublist(from, to),
-        lines.sublist(from, to),
-      );
   const Map<String, Object?> unknown = <String, Object?>{'verdict': 'unknown'};
   if (n == 0) return unknown;
-  final SubtitleAutoAlignResult whole = measure(0, n);
-  final SubtitleAutoAlignResult first = measure(0, n ~/ 2);
-  final SubtitleAutoAlignResult second = measure(n ~/ 2, n);
-  if (first.status == SubtitleAutoAlignStatus.aligned &&
-      second.status == SubtitleAutoAlignStatus.aligned &&
-      (first.offsetMs - second.offsetMs).abs() >
-          kSubtitleCheckOffsetToleranceMs) {
-    return <String, Object?>{
-      'verdict': 'drifts',
-      'firstHalfMs': first.offsetMs,
-      'secondHalfMs': second.offsetMs,
-    };
+  final int half = n ~/ 2;
+  final SubtitleAutoAlignResult whole = bestOffsetMsByCrossCorrelation(
+    audio.sublist(0, n),
+    lines.sublist(0, n),
+  );
+  final SubtitleAutoAlignResult first = bestOffsetMsByCrossCorrelation(
+    audio.sublist(0, half),
+    lines.sublist(0, half),
+  );
+  if (first.status == SubtitleAutoAlignStatus.aligned) {
+    final int bins = first.offsetMs ~/ kSubtitleAutoAlignBinMs;
+    final SubtitleAutoAlignResult rest = bestOffsetMsByCrossCorrelation(
+      audio.sublist(half, n),
+      <double>[
+        for (int i = half - bins; i < n - bins; i++)
+          i >= 0 && i < lines.length ? lines[i] : 0,
+      ],
+      // 前后半各在搜索范围的一端时，差的是两倍。
+      maxShiftMs: kSubtitleAutoAlignMaxShiftMs * 2,
+    );
+    if (rest.status == SubtitleAutoAlignStatus.aligned &&
+        rest.offsetMs.abs() > kSubtitleCheckOffsetToleranceMs) {
+      return <String, Object?>{
+        'verdict': 'drifts',
+        'firstHalfMs': first.offsetMs,
+        'secondHalfMs': first.offsetMs + rest.offsetMs,
+      };
+    }
   }
   if (whole.status != SubtitleAutoAlignStatus.aligned) return unknown;
   return <String, Object?>{

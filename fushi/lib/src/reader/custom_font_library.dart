@@ -14,7 +14,6 @@ import 'package:fushi/src/onboarding/font_starter_pack.dart'
         FontStarterPackStore;
 import 'package:fushi/src/pages/implementations/custom_fonts_page.dart';
 import 'package:fushi/src/pages/implementations/font_preview/system_font_catalog.dart';
-import 'package:fushi/src/reader/font_catalog.dart';
 import 'package:fushi/src/reader/font_language_scope.dart';
 import 'package:fushi/src/reader/font_download_service.dart';
 import 'package:fushi/src/reader/font_file_health.dart'

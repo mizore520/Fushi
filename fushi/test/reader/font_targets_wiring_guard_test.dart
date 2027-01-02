@@ -1,8 +1,10 @@
+// tests-for-changes: fushi/lib/**
 import 'dart:io';
 
 import 'package:test/test.dart';
 
 import '../helpers/dart_decl_ast.dart';
+import '../helpers/source_corpus.dart';
 import '../helpers/source_guard.dart';
 
 /// TODO-049 wiring guard (source scan, sibling of reader_live_settings_guard).
@@ -176,15 +178,9 @@ void main() {
       'persistCustomFontState(': <String>{},
       'FontCatalogWriteQueue.run(': <String>{},
     };
-    for (final FileSystemEntity entity in Directory(
-      'lib',
-    ).listSync(recursive: true)) {
-      if (entity is! File || !entity.path.endsWith('.dart')) continue;
-      final String code = maskComments(entity.readAsStringSync());
+    for (final SourceFile file in dartSourcesUnder('lib')) {
       for (final MapEntry<String, Set<String>> user in users.entries) {
-        if (code.contains(user.key)) {
-          user.value.add(entity.path.replaceAll(r'\', '/'));
-        }
+        if (file.masked.contains(user.key)) user.value.add(file.path);
       }
     }
     for (final MapEntry<String, Set<String>> user in users.entries) {
