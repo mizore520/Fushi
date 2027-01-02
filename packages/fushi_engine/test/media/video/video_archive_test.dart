@@ -505,4 +505,32 @@ void main() {
     expect(result.archived, isEmpty);
     expect(File(real).existsSync(), isTrue);
   });
+
+  test('BUG-6403：归档挂钩期间仅视频链接改指别处而被撤回时，同目录外挂字幕也一并保留', () async {
+    final String targetA = p.join(temp.path, 'targets', 'A.mkv');
+    final String targetB = p.join(temp.path, 'targets', 'B.mkv');
+    _touch(targetA);
+    _touch(targetB);
+    final String linkDir = p.join(temp.path, 'lib');
+    Directory(linkDir).createSync(recursive: true);
+    final String videoLink = p.join(linkDir, 'ep01.mkv');
+    Link(videoLink).createSync(targetA);
+    final String subPath = p.join(linkDir, 'ep01.srt');
+    _touch(subPath);
+
+    final String uid = await admit(videoLink);
+    final VideoArchiveResult result = await archiveVideoBooks(
+      database: db,
+      bookUids: <String>[uid],
+      localFileHooks: LocalVideoFileDeleteHooks(
+        beforeDelete: (_) async {
+          Link(videoLink).updateSync(targetB);
+        },
+      ),
+    );
+    expect(result.archived, isEmpty);
+    expect(File(targetA).existsSync(), isTrue);
+    expect(File(targetB).existsSync(), isTrue);
+    expect(File(subPath).existsSync(), isTrue, reason: '视频归档撤回时，外挂字幕不得孤立删除');
+  });
 }

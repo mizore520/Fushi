@@ -333,17 +333,25 @@ void main() {
       expect(a.existsSync(), isTrue);
     });
 
-    test('护栏比对折大小写：Windows 上大小写不同仍是同一个文件', () async {
+    test('护栏比对折大小写：大小写不敏感卷上大小写不同仍是同一个文件，大小写敏感卷上互不挡', () async {
       // 这正是 normalizeVideoPath 当判据时漏掉的那一格：它不折大小写，
       // `D:\a\b.mkv` 与 `d:\a\b.mkv` 被判成两个文件，护栏漏命中就删掉了用户
-      // 还在用的那一份。
+      // 还在用的那一份。只翻转文件名大小写、保持父目录存在：Linux 上父目录存在时
+      // 缺失的异大小写文件名确证为 missing（不触发断链保护）；Windows 与大小写不敏感
+      // 的 macOS 卷上两者指向同一物理文件，必须保留（BUG-6403）。
       final File a = File(p.join(tmp.path, 'Case.mkv'))..writeAsStringSync('a');
+      final String swapped = p.join(
+        p.dirname(a.path),
+        _swapCase(p.basename(a.path)),
+      );
+      final bool samePhysicalFile =
+          Platform.isWindows || File(swapped).existsSync();
       final LocalFileDeleteReport report = await deleteLocalVideoFiles(
         candidates: <String>[a.path],
-        stillReferenced: <String>{platformPathKey(_swapCase(a.path))},
+        stillReferenced: <String>{platformPathKey(swapped)},
       );
-      if (Platform.isWindows) {
-        expect(report.removed, isEmpty, reason: 'Windows 上大小写不同 = 同一个文件');
+      if (samePhysicalFile) {
+        expect(report.removed, isEmpty, reason: '大小写不敏感卷上大小写不同 = 同一个文件');
         expect(a.existsSync(), isTrue);
       } else {
         expect(report.removedSet, <String>{
@@ -352,6 +360,125 @@ void main() {
         expect(a.existsSync(), isFalse);
       }
     });
+
+    test('BUG-6403：目录链接指向同一物理文件时，护栏按真实路径挡住不删', () async {
+      final Directory realDir = Directory(p.join(tmp.path, 'real'))
+        ..createSync();
+      final File realFile = File(p.join(realDir.path, 'ep01.mkv'))
+        ..writeAsStringSync('video');
+      final String aliasDir = p.join(tmp.path, 'alias');
+      Link(aliasDir).createSync(realDir.path);
+      final String aliasFile = p.join(aliasDir, 'ep01.mkv');
+
+      final LocalFileDeleteReport report = await deleteLocalVideoFiles(
+        candidates: <String>[aliasFile],
+        stillReferenced: <String>{platformPathKey(realFile.path)},
+      );
+      expect(report.removed, isEmpty);
+      expect(report.failures, isEmpty);
+      expect(realFile.existsSync(), isTrue);
+    });
+
+    test('BUG-6403：幸存引用所在的目录链接已断开，末级名相同不删、不同照常删', () async {
+      final Directory realDir = Directory(p.join(tmp.path, 'real'))
+        ..createSync();
+      final File keep = File(p.join(realDir.path, 'Movie.mkv'))
+        ..writeAsStringSync('keep');
+      final File drop = File(p.join(realDir.path, 'Other.mkv'))
+        ..writeAsStringSync('drop');
+      final Directory target = Directory(p.join(tmp.path, 'drive-target'))
+        ..createSync();
+      final String mount = p.join(tmp.path, 'Z');
+      Link(mount).createSync(target.path);
+      target.deleteSync();
+
+      final LocalFileDeleteReport report = await deleteLocalVideoFiles(
+        candidates: <String>[keep.path, drop.path],
+        stillReferenced: <String>{
+          platformPathKey(p.join(mount, 'Movies', 'movie.MKV')),
+        },
+      );
+      expect(report.removedSet, <String>{drop.path});
+      expect(keep.existsSync(), isTrue);
+      expect(drop.existsSync(), isFalse);
+    });
+
+    test('BUG-6403：确认已不存在的同名幸存引用（父目录还在）不挡删除', () async {
+      final Directory realDir = Directory(p.join(tmp.path, 'real'))
+        ..createSync();
+      final File file = File(p.join(realDir.path, 'Movie.mkv'))
+        ..writeAsStringSync('x');
+      final Directory oldDir = Directory(p.join(tmp.path, 'old'))..createSync();
+
+      final LocalFileDeleteReport report = await deleteLocalVideoFiles(
+        candidates: <String>[file.path],
+        stillReferenced: <String>{
+          platformPathKey(p.join(oldDir.path, 'Movie.mkv')),
+        },
+      );
+      expect(report.removedSet, <String>{file.path});
+      expect(file.existsSync(), isFalse);
+    });
+
+    test('BUG-6403：候选自身是断链（解析不了真实位置）时保守不删', () async {
+      final String broken = p.join(tmp.path, 'broken.mkv');
+      Link(broken).createSync(p.join(tmp.path, 'missing-target.mkv'));
+
+      final LocalFileDeleteReport report = await deleteLocalVideoFiles(
+        candidates: <String>[broken],
+        stillReferenced: const <String>{},
+      );
+      expect(report.removed, isEmpty);
+      expect(Link(broken).existsSync(), isTrue);
+    });
+
+    test('BUG-6403：空候选直接返回空报告；同时传 referenceGuard 与额外别名引用也按真实路径挡住', () async {
+      final LocalFileDeleteReport empty = await deleteLocalVideoFiles(
+        candidates: const <String>[],
+        stillReferenced: <String>{p.join(tmp.path, 'never-checked.mkv')},
+      );
+      expect(empty.removed, isEmpty);
+      expect(empty.failures, isEmpty);
+
+      final Directory realDir = Directory(p.join(tmp.path, 'extra_real'))
+        ..createSync();
+      final File target = File(p.join(realDir.path, 'ep01.mkv'))
+        ..writeAsStringSync('x');
+      final String aliasDir = p.join(tmp.path, 'extra_alias');
+      Link(aliasDir).createSync(realDir.path);
+      final LocalFileReferenceGuard baseGuard =
+          await LocalFileReferenceGuard.fromPaths(const <String>[]);
+
+      final LocalFileDeleteReport report = await deleteLocalVideoFiles(
+        candidates: <String>[target.path],
+        stillReferenced: <String>{p.join(aliasDir, 'ep01.mkv')},
+        referenceGuard: baseGuard,
+      );
+      expect(report.removed, isEmpty);
+      expect(target.existsSync(), isTrue);
+    });
+
+    test(
+      'BUG-6403：isSidecarSubtitleClaimedByOtherVideo 在目录列举失败时保守保留字幕',
+      () async {
+        final String sub = p.join(tmp.path, 'ep01.srt');
+        expect(
+          await isSidecarSubtitleClaimedByOtherVideo(
+            sub,
+            listDir: (String _) async => null,
+          ),
+          isTrue,
+          reason: '目录列举失败无法确认是否仍有同主干视频，必须保守保留字幕',
+        );
+        expect(
+          await isSidecarSubtitleClaimedByOtherVideo(
+            sub,
+            listDir: (String _) async => const <String>[],
+          ),
+          isFalse,
+        );
+      },
+    );
   });
 
   group('sidecarSubtitlesForDeletedVideo（BUG-2565）', () {

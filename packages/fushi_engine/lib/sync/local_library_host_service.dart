@@ -97,6 +97,7 @@ import 'package:fushi_engine/media/video/video_playback_settings_store.dart';
 import 'package:fushi_engine/media/video/stream_video_sync.dart';
 import 'package:fushi_engine/media/video/video_local_files.dart'
     show
+        LocalFileReferenceGuard,
         VideoLibraryFileReferences,
         deleteLocalVideoFiles,
         localVideoSidecarSubtitleCandidates,
@@ -104,6 +105,8 @@ import 'package:fushi_engine/media/video/video_local_files.dart'
         videoBookEpisodePath;
 import 'package:fushi_engine/media/video/video_member_file.dart'
     show hasLocalMediaFile, hasLocalSingleMediaFile, videoMemberPresencePath;
+import 'package:fushi_engine/storage/real_path_resolver.dart'
+    show RealPathResolver;
 import 'package:fushi_engine/sync/online_novel_book.dart';
 import 'package:fushi_engine/sync/ttu_filename.dart' show sanitizeTtuFilename;
 import 'package:fushi_engine/sync/online_manga_host_reader.dart';

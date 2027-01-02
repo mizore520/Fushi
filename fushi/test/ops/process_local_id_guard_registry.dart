@@ -125,6 +125,8 @@ const Map<String, String> processLocalIdGuardTableKeys = <String, String>{
   // 归档前批量解析真实路径的结果：键是调用方给的磁盘路径归一后的文本（platformPathKey）。
   '../packages/fushi_engine/lib/storage/real_path_resolver.dart#RealPathResolver._identities':
       'normalized absolute file path (platformPathKey)',
+  '../packages/fushi_engine/lib/storage/real_path_resolver.dart#RealPathResolver._recheckIdentities':
+      'normalized absolute file path (platformPathKey)',
   // 漫画识别时的页清单快照：键是页图在书内的相对路径。
   '../packages/fushi_engine/lib/ocr/manga_ocr_page_snapshot.dart#MangaPageSnapshot._pages':
       'page image path relative to the book directory',

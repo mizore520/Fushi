@@ -37,10 +37,50 @@ Future<ResolvedPathIdentity> resolveDiscUnitRealKey(
   );
 }
 
+String _discTypeTag({required bool isDvd}) => isDvd ? 'dvd' : 'bd';
+
+/// 盘直接躺在盘符 / 共享根下（无目录名，如 `Z:\BDMV`）时的名字键。
+String unnamedDiscUnitNameKey({required bool isDvd}) =>
+    '${_discTypeTag(isDvd: isDvd)}|';
+
+/// 匹配同类型任一解析不了的盘的通配键（仅在候选自身也无目录名时查询；前缀 `any:` 与
+/// `bd|` / `dvd|` 互不冲突）。
+String _anyDiscUnitNameKey({required bool isDvd}) =>
+    'any:${_discTypeTag(isDvd: isDvd)}';
+
 /// 盘的名字键：盘根目录名 + 类型。盘的真实位置解析不了时，靠它判断「有没有可能就是要删的
-/// 那张」。盘直接躺在盘符 / 共享根下的没有名字，只与同样没有名字的盘相等。
+/// 那张」。盘直接躺在盘符 / 共享根下时目录名为空（[unnamedDiscUnitNameKey]）。
 String discUnitNameKey(DiscUnit unit) =>
-    '${unit.isDvd ? 'dvd' : 'bd'}|${pathLeafName(unit.rootPath)}';
+    '${_discTypeTag(isDvd: unit.isDvd)}|${pathLeafName(unit.rootPath)}';
+
+/// 真实位置解析不了的在库盘引用应登记的名字键（BUG-6384 / BUG-6403）。
+///
+/// 除自身的 [discUnitNameKey] 外，还登记同类型通配键，供自身也落在盘符 / 共享根、没有
+/// 目录名可比的候选盘保守命中。
+Set<String> unresolvedDiscUnitNameKeys(DiscUnit unit) => <String>{
+  discUnitNameKey(unit),
+  _anyDiscUnitNameKey(isDvd: unit.isDvd),
+};
+
+/// 候选盘与解析不了的在库盘引用比对时要查的名字键（BUG-6384 / BUG-6403）。
+///
+/// - 候选自身与已解析真身（若有）的 [discUnitNameKey]；
+/// - 同类型的 [unnamedDiscUnitNameKey]：直接映射成盘符 / 共享根（如 `Z:\BDMV`）且断开的
+///   在库盘没有目录名，可能正映射着这张盘，必须挡住；
+/// - 若候选连真身也没有目录名（自身也在盘符 / 共享根下），再查同类型通配键。
+Set<String> candidateDiscUnitNameKeys(DiscUnit disc, {DiscUnit? realDisc}) {
+  final String rawLeaf = pathLeafName(disc.rootPath);
+  final String realLeaf = realDisc == null
+      ? ''
+      : pathLeafName(realDisc.rootPath);
+  return <String>{
+    discUnitNameKey(disc),
+    if (realDisc != null) discUnitNameKey(realDisc),
+    unnamedDiscUnitNameKey(isDvd: disc.isDvd),
+    if (rawLeaf.isEmpty && realLeaf.isEmpty)
+      _anyDiscUnitNameKey(isDvd: disc.isDvd),
+  };
+}
 
 /// 文件的名字键，用途同 [discUnitNameKey]：普通文件是末级名；盘的码流每张盘都叫
 /// `00001.m2ts` 之类，要连盘的名字一起比。
@@ -49,6 +89,52 @@ String mediaFileNameKey(String path) {
   return disc == null
       ? pathLeafName(path)
       : '${discUnitNameKey(disc)}|${pathLeafName(path)}';
+}
+
+/// 真实位置解析不了的在库文件引用应登记的名字键（口径同 [unresolvedDiscUnitNameKeys]）。
+///
+/// 普通文件与 `.iso` 镜像自带文件名；文件夹形态原盘码流（`BDMV/STREAM/*.m2ts`、
+/// `VIDEO_TS/*.VOB`）另登记同类型+同码流名的通配键，供无目录名盘上的候选码流命中。
+Set<String> unresolvedMediaFileNameKeys(String path) {
+  final DiscUnit? disc = discUnitForStreamFilePath(path);
+  if (disc == null || isDiscImagePath(disc.rootPath)) {
+    return <String>{mediaFileNameKey(path)};
+  }
+  final String leaf = pathLeafName(path);
+  return <String>{
+    mediaFileNameKey(path),
+    '${_anyDiscUnitNameKey(isDvd: disc.isDvd)}|$leaf',
+  };
+}
+
+/// 候选文件与解析不了的在库引用比对时要查的名字键（口径同 [candidateDiscUnitNameKeys]）。
+Set<String> candidateMediaFileNameKeys(String path, {String? realPath}) {
+  final Set<String> out = <String>{
+    mediaFileNameKey(path),
+    if (realPath != null) mediaFileNameKey(realPath),
+  };
+  final List<(DiscUnit, String)> folderStreams = <(DiscUnit, String)>[
+    for (final String pth in <String>[path, if (realPath != null) realPath])
+      if (discUnitForStreamFilePath(pth) case final DiscUnit disc
+          when !isDiscImagePath(disc.rootPath))
+        (disc, pth),
+  ];
+  if (folderStreams.isEmpty) return out;
+  final bool allUnnamed = folderStreams.every(
+    ((DiscUnit, String) pair) => pathLeafName(pair.$1.rootPath).isEmpty,
+  );
+  for (final (DiscUnit disc, String pth) in folderStreams) {
+    final String leaf = pathLeafName(pth);
+    // 额外查普通末级名键：直接映射进 `BDMV/STREAM` 目录的别名（如 `X:\00011.m2ts`）断开时
+    // 没有盘结构前缀、只登记了普通末级名；结构明确的另一张有名盘码流登记的是带 `bd|` /
+    // `any:bd|` 前缀的键，不会与此冲突（BUG-6403）。
+    if (leaf.isNotEmpty) out.add(leaf);
+    out.add('${unnamedDiscUnitNameKey(isDvd: disc.isDvd)}|$leaf');
+    if (allUnnamed) {
+      out.add('${_anyDiscUnitNameKey(isDvd: disc.isDvd)}|$leaf');
+    }
+  }
+  return out;
 }
 
 /// 原盘标题成员路径 [memberPath] 所在的盘；不是原盘标题返回 null。

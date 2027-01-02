@@ -12,10 +12,18 @@ import 'package:drift/drift.dart' show Value;
 import 'package:fushi_core/fushi_core.dart';
 import 'package:fushi_engine/foundation/engine_log.dart';
 import 'package:fushi_engine/media/video/disc/disc_format.dart';
+import 'package:fushi_engine/media/video/disc/disc_streams.dart' show DiscUnit;
 import 'package:fushi_engine/media/video/external_video.dart'
     show normalizeVideoPath;
 import 'package:fushi_engine/media/video/library/video_download_path_mapping.dart';
 import 'package:fushi_engine/media/video/video_book_repository.dart';
+import 'package:fushi_engine/media/video/video_local_files.dart'
+    show
+        LocalFileReferenceGuard,
+        VideoLibraryFileReferences,
+        isSidecarSubtitleClaimedByOtherVideo;
+import 'package:fushi_engine/media/video/video_sidecar.dart'
+    show isSidecarSubtitleSuffix;
 import 'package:path/path.dart' as p;
 
 /// 发布里随附的纯音频（CD / OST）交给音乐库。
@@ -40,10 +48,13 @@ abstract interface class VideoDownloadJobController {
   Future<bool> skipBackendFile(VideoDownloadJobRow job, int fileIndex);
 
   /// 删任务；[deleteBackendPayload] 为 false 时只摘种子、不让引擎删数据。
+  /// [protectLibraryReferences] 为 true（库侧删文件对账触发）时，删附件前避开仍被幸存视频库
+  /// 行引用的文件（含真实路径与断开链接护栏，BUG-6403）。
   Future<void> deleteJob(
     String jobId, {
     required bool deleteFiles,
     bool deleteBackendPayload = true,
+    bool protectLibraryReferences = false,
   });
 
   /// 摘掉已完成、但来源已被删除的种子。返回摘掉的条数。
@@ -231,6 +242,7 @@ Future<void> deletePersistedVideoDownloadJob({
   required bool deleteFiles,
   required Iterable<VideoDownloadPathMapping> pathMappings,
   required VideoDownloadBackendTorrentFate backendTorrent,
+  bool protectLibraryReferences = false,
 }) async {
   final List<String> undeleted = <String>[];
   if (deleteFiles) {
@@ -285,9 +297,22 @@ Future<void> deletePersistedVideoDownloadJob({
             observedSavePath,
           );
     // 已在库里删掉的集不再删第二次（那个位置上可能已是别的文件），但它留下的空目录
-    // 照样回收。
+    // 照样回收。对由后端相对路径拼出的路径同时校验祖先不含符号链接，防止穿过目录链接
+    // 越界删到保存根之外的普通文件（BUG-6403）。
     final Set<String> prunablePaths = <String>{};
+    final Set<String> backendDerivedKeys = <String>{};
+    String? realSaveRoot;
     if (localSaveRoot != null) {
+      final String normalizedSaveRoot = p.normalize(p.absolute(localSaveRoot));
+      final ResolvedPathIdentity saveRootId = await resolveRealPathIdentity(
+        normalizedSaveRoot,
+      );
+      if (saveRootId.kind == PathIdentityKind.resolved) {
+        realSaveRoot = saveRootId.key;
+      }
+      final Set<String> explicitKeys = managedPaths
+          .map(platformPathKey)
+          .toSet();
       for (final VideoDownloadJobFileRow file in files) {
         if (selective && !file.selected) continue;
         if (file.currentRelativePath.trim().isEmpty) continue;
@@ -303,15 +328,50 @@ Future<void> deletePersistedVideoDownloadJob({
           );
           continue;
         }
-        (isVideoFileRemovedFromLibrary(file) ? prunablePaths : managedPaths)
-            .add(resolved);
+        if (await _hasSymlinkAncestorWithinRoot(
+          p.dirname(resolved),
+          normalizedSaveRoot,
+        )) {
+          engineLog.log(
+            'VideoDownloadJobDelete',
+            'Refused to follow symlinked directory inside observed save path: '
+                '${file.currentRelativePath}',
+          );
+          continue;
+        }
+        if (isVideoFileRemovedFromLibrary(file)) {
+          prunablePaths.add(resolved);
+        } else {
+          final String resolvedKey = platformPathKey(resolved);
+          if (!explicitKeys.contains(resolvedKey)) {
+            backendDerivedKeys.add(resolvedKey);
+          }
+          managedPaths.add(resolved);
+        }
       }
     }
     final Set<String> othersPaths = await videoPathKeysPlacedByOtherJobs(
       database,
       job.jobId,
     );
-    final Set<String> removedPaths = <String>{};
+    final VideoLibraryFileReferences? libraryRefs = protectLibraryReferences
+        ? await VideoBookRepository(database).readFileReferences()
+        : null;
+    final LocalFileReferenceGuard? referenceGuard =
+        (protectLibraryReferences || othersPaths.isNotEmpty)
+        ? await LocalFileReferenceGuard.fromPaths(
+            <String>{
+              ...othersPaths,
+              if (libraryRefs != null) ...libraryRefs.protectedLocalPaths(),
+            },
+            keptDiscs: libraryRefs?.protectedTitleDiscs() ?? const <DiscUnit>[],
+          )
+        : null;
+    if (referenceGuard != null && managedPaths.isNotEmpty) {
+      await referenceGuard.resolver.resolveAll(managedPaths);
+    }
+    final List<({String path, FileSystemEntityType type})> eligible =
+        <({String path, FileSystemEntityType type})>[];
     for (final String path in managedPaths) {
       if (othersPaths.contains(platformPathKey(path))) continue;
       try {
@@ -320,6 +380,51 @@ Future<void> deletePersistedVideoDownloadJob({
           followLinks: false,
         );
         if (type == FileSystemEntityType.directory) continue;
+        if (type != FileSystemEntityType.notFound &&
+            referenceGuard != null &&
+            await referenceGuard.isProtected(path)) {
+          continue;
+        }
+        eligible.add((path: path, type: type));
+      } on Object catch (error, stack) {
+        undeleted.add(path);
+        engineLog.log(
+          'VideoDownloadJobDelete',
+          'Failed to inspect $path: $error',
+          stack,
+        );
+      }
+    }
+    final Set<String> deletingKeys = <String>{
+      for (final (:String path, type: _) in eligible) platformPathKey(path),
+    };
+    final Map<String, List<String>?> sidecarDirCache =
+        <String, List<String>?>{};
+    final Set<String> removedPaths = <String>{};
+    for (final (:String path, :FileSystemEntityType type) in eligible) {
+      try {
+        if (type == FileSystemEntityType.file &&
+            backendDerivedKeys.contains(platformPathKey(path))) {
+          if (realSaveRoot == null) continue;
+          final ResolvedPathIdentity realFileId = await resolveRealPathIdentity(
+            path,
+          );
+          if (realFileId.kind != PathIdentityKind.resolved ||
+              realFileId.key == null ||
+              !p.isWithin(realSaveRoot, realFileId.key!)) {
+            continue;
+          }
+        }
+        if (protectLibraryReferences &&
+            type != FileSystemEntityType.notFound &&
+            isSidecarSubtitleSuffix(p.extension(path)) &&
+            await isSidecarSubtitleClaimedByOtherVideo(
+              path,
+              alsoDeleting: deletingKeys,
+              dirFilesCache: sidecarDirCache,
+            )) {
+          continue;
+        }
         if (type == FileSystemEntityType.file) {
           await File(path).delete();
         } else if (type == FileSystemEntityType.link) {
@@ -337,7 +442,7 @@ Future<void> deletePersistedVideoDownloadJob({
     }
     if (localSaveRoot != null) {
       await pruneEmptyVideoDownloadDirectories(
-        paths: <String>{...managedPaths, ...prunablePaths},
+        paths: <String>{...removedPaths, ...prunablePaths},
         root: localSaveRoot,
       );
     }
@@ -408,18 +513,43 @@ Future<void> pruneEmptyVideoDownloadDirectories({
   required String root,
 }) async {
   final String normalizedRoot = p.normalize(p.absolute(root));
+  final ResolvedPathIdentity rootId = await resolveRealPathIdentity(
+    normalizedRoot,
+  );
+  if (rootId.kind != PathIdentityKind.resolved || rootId.key == null) return;
+  final String realRoot = rootId.key!;
   // 已删掉（或本来就不存在）的目录：别的路径再走到这里时直接往上，不必重试。
   // 非空目录**不**记：它可能只是因为兄弟空目录还没轮到才非空，后面的路径删完
   // 兄弟后会再试一次。
   final Set<String> gone = <String>{};
   for (final String path in paths) {
     String directory = p.dirname(p.normalize(p.absolute(path)));
+    if (!p.isWithin(normalizedRoot, directory)) continue;
+    // 任一祖先是符号链接 / Junction（如 `root/ShowLink/Season 01`）时直接跳过整条分支：
+    // 不穿过链接删链接目标下的空子目录，也不删链接本身（BUG-6403）。
+    if (await _hasSymlinkAncestorWithinRoot(directory, normalizedRoot)) {
+      continue;
+    }
     while (p.isWithin(normalizedRoot, directory)) {
       final String key = platformPathKey(directory);
       if (!gone.contains(key)) {
         try {
-          final Directory entry = Directory(directory);
-          if (await entry.exists()) await entry.delete();
+          final FileSystemEntityType type = await FileSystemEntity.type(
+            directory,
+            followLinks: false,
+          );
+          if (type == FileSystemEntityType.link) break;
+          if (type == FileSystemEntityType.directory) {
+            final ResolvedPathIdentity dirId = await resolveRealPathIdentity(
+              directory,
+            );
+            if (dirId.kind != PathIdentityKind.resolved ||
+                dirId.key == null ||
+                !p.isWithin(realRoot, dirId.key!)) {
+              break;
+            }
+            await Directory(directory).delete();
+          }
         } on FileSystemException {
           break;
         }
@@ -428,6 +558,28 @@ Future<void> pruneEmptyVideoDownloadDirectories({
       directory = p.dirname(directory);
     }
   }
+}
+
+/// 从 [directory] 向上走到 [normalizedRoot]（不含根）之间是否有符号链接 / Junction。
+Future<bool> _hasSymlinkAncestorWithinRoot(
+  String directory,
+  String normalizedRoot,
+) async {
+  String cursor = directory;
+  while (p.isWithin(normalizedRoot, cursor)) {
+    try {
+      if (await FileSystemEntity.type(cursor, followLinks: false) ==
+          FileSystemEntityType.link) {
+        return true;
+      }
+    } on FileSystemException {
+      return true;
+    }
+    final String parent = p.dirname(cursor);
+    if (parent == cursor) break;
+    cursor = parent;
+  }
+  return false;
 }
 
 /// [file] 的 `finalAbsolutePath` 是不是 [job] 自己落位的文件（BUG-6799）。
@@ -673,6 +825,7 @@ Future<void> reconcileVideoDownloadJobsAfterLocalDelete({
             job.jobId,
             deleteFiles: !keepOtherFiles,
             deleteBackendPayload: false,
+            protectLibraryReferences: true,
           );
         } else {
           // 没有流水线 = 拿不到核对过身份的后端绑定：只按同机视角解释任务的
@@ -684,6 +837,7 @@ Future<void> reconcileVideoDownloadJobsAfterLocalDelete({
             deleteFiles: !keepOtherFiles,
             pathMappings: const <VideoDownloadPathMapping>[],
             backendTorrent: kVideoDownloadNoPipelineTorrentFate,
+            protectLibraryReferences: true,
           );
         }
       } else {

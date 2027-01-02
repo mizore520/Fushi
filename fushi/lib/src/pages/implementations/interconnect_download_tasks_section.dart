@@ -16,12 +16,10 @@ import 'package:fushi/src/media/video/video_library_delete.dart';
 import 'package:fushi/src/models/app_model.dart';
 import 'package:fushi/src/startup/media_handle_registry.dart';
 import 'package:fushi_core/fushi_core.dart'
-    show
-        FushiDatabase,
-        LocalFileDeleteFailure,
-        LocalFileDeleteReport,
-        deleteLocalFiles;
+    show FushiDatabase, LocalFileDeleteFailure, LocalFileDeleteReport;
 import 'package:fushi_engine/media/video/video_book_repository.dart';
+import 'package:fushi_engine/media/video/video_local_files.dart'
+    show LocalFileReferenceGuard, deleteLocalVideoFiles;
 import 'package:fushi_engine/sync/deletion_propagation.dart'
     show DeleteDecision, DeleteScope;
 import 'package:fushi/src/media/discovery/discovery_labels.dart';
@@ -142,11 +140,20 @@ Future<bool> deleteCompletedInterconnectDownloadFiles({
       ),
     ),
     deleteOrphanFile: (String path) async {
-      // 与媒体库删除链同一顺序：正握着它的播放器先放句柄，再删。
+      // 与媒体库删除链同一顺序：正握着它的播放器先放句柄，再过统一真实路径护栏删除
+      // （防止库里已有行经目录链接引用该文件时 `findByVideoPath` 漏命中而误删，BUG-6403）。
       await (releaseHandles ?? MediaHandleRegistry.instance.releaseHolding)(
         <String>[path],
       );
-      return deleteLocalFiles(<String>[path]);
+      final LocalFileReferenceGuard guard =
+          await LocalFileReferenceGuard.fromVideoLibrary(
+            await repo.readFileReferences(),
+          );
+      return deleteLocalVideoFiles(
+        candidates: <String>[path],
+        stillReferenced: guard.textKeys,
+        referenceGuard: guard,
+      );
     },
     fileExists: (String path) => File(path).exists(),
     report: report,

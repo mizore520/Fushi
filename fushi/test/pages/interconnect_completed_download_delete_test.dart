@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:fushi_core/fushi_core.dart' show FushiDatabase;
+import 'package:fushi_core/fushi_core.dart'
+    show FushiDatabase, VideoBooksCompanion, rootRegistry;
+import 'package:path/path.dart' as p;
 
 import 'package:fushi/src/media/video/video_library_delete.dart';
 import 'package:fushi/src/pages/implementations/interconnect_download_tasks_section.dart';
@@ -107,5 +109,50 @@ void main() {
     );
     expect(File('${tmp.path}/ep2.mp4').existsSync(), isTrue);
     expect(manager.taskFor('ep2'), isNotNull);
+  });
+
+  test('BUG-6403：幸存库行经目录链接引用该成品文件时，孤儿文件删除走真实路径护栏保留文件与任务', () async {
+    final Directory realDir = Directory(p.join(tmp.path, 'real'))..createSync();
+    final String aliasDir = p.join(tmp.path, 'alias');
+    Link(aliasDir).createSync(realDir.path);
+    final File destFile = File(p.join(realDir.path, 'ep1.mp4'));
+    await manager.startVideoDownload(
+      id: 'ep1',
+      title: 'ep1',
+      dest: destFile,
+      origin: InterconnectDownloadOrigin.extension,
+      run:
+          (
+            File dest, {
+            void Function(double progress)? onProgress,
+            void Function(int received, int? total)? onBytes,
+            Future<void>? cancelSignal,
+          }) async => dest.writeAsBytesSync(<int>[1, 2, 3]),
+    );
+    final InterconnectDownloadTask task = manager.taskFor('ep1')!;
+    // 库行以目录链接路径入库，findByVideoPath 文本匹配不到 destFile.path，
+    // 必须靠 deleteOrphanFile 的真实路径护栏拦下。
+    await db.upsertVideoBook(
+      VideoBooksCompanion.insert(
+        bookUid: 'video/via-alias',
+        title: 'via-alias',
+        videoPath: rootRegistry.toStored(p.join(aliasDir, 'ep1.mp4')),
+      ),
+    );
+    VideoLibraryDeleteResult? reported;
+
+    final bool done = await deleteCompletedInterconnectDownloadFiles(
+      database: db,
+      pipeline: null,
+      manager: manager,
+      task: task,
+      report: (VideoLibraryDeleteResult r) => reported = r,
+      releaseHandles: (List<String> _) async {},
+    );
+
+    expect(done, isFalse);
+    expect(destFile.existsSync(), isTrue, reason: '真实路径护栏必须挡住经别名仍在用的文件');
+    expect(manager.taskFor('ep1'), isNotNull);
+    expect(reported?.localFiles.failures, isNotEmpty);
   });
 }

@@ -58,6 +58,8 @@ import 'package:fushi_core/fushi_core.dart';
 
 import 'package:fushi_engine/foundation/engine_log.dart';
 import 'package:fushi_engine/media/video/disc/disc_streams.dart';
+import 'package:fushi_engine/media/video/dvd/dvd_title_path.dart'
+    show isDiscImagePath;
 import 'package:fushi_engine/media/video/library/video_library_projection.dart';
 import 'package:fushi_engine/media/video/video_book_repository.dart';
 import 'package:fushi_engine/media/video/video_local_files.dart';
@@ -202,6 +204,7 @@ Future<VideoArchivePlan> planVideoArchive({
         row,
   ];
   await library.resolveRealFileKeys(targets);
+  await library.listTargetDiscStreams(targets);
   final Map<String, VideoArchiveUse> inUse = _withholdInUse(
     targets,
     library,
@@ -221,7 +224,7 @@ Future<VideoArchivePlan> planVideoArchive({
     ),
     musicInUse: <VideoBookRow>[
       for (final VideoBookRow row in library.rows)
-        if (inUse.containsKey(row.bookUid)) row,
+        if ((inUse[row.bookUid]?.musicTracks ?? 0) > 0) row,
     ],
   );
 }
@@ -233,9 +236,33 @@ class _LibraryView {
   final List<VideoBookRow> rows;
   final RealPathResolver resolver;
   final Expando<VideoOriginals> _originals = Expando<VideoOriginals>();
+  final Map<String, List<String>?> _discStreams = <String, List<String>?>{};
 
   VideoOriginals originalsOf(VideoBookRow row) =>
       _originals[row] ??= VideoOriginals.of(row);
+
+  /// 列出候选目标用到的每张标题盘此刻在盘上的码流文件（用于与无目录名断开码流精确比对，
+  /// 避免 `Z:\BDMV\STREAM\99999.m2ts` 误拦不含该码流的其它 BD 盘，BUG-6403）。
+  Future<void> listTargetDiscStreams(Iterable<VideoBookRow> targetRows) async {
+    for (final VideoBookRow row in targetRows) {
+      for (final MapEntry<String, DiscUnit> entry in originalsOf(
+        row,
+      ).titleDiscs.entries) {
+        if (_discStreams.containsKey(entry.key) ||
+            discUnresolvable(entry.value)) {
+          continue;
+        }
+        final List<String>? streams = await listDiscStreamFiles(entry.value);
+        _discStreams[entry.key] = streams;
+        if (streams != null && streams.isNotEmpty) {
+          await resolver.resolveAll(streams);
+        }
+      }
+    }
+  }
+
+  List<String>? cachedDiscStreams(DiscUnit disc) =>
+      _discStreams[discUnitKey(disc)];
 
   /// 解析没归档的各行用着的全部盘。
   Future<void> resolveRealDiscKeys() => resolver.resolveAll(<String>[
@@ -260,45 +287,92 @@ class _LibraryView {
   /// 行引用到的全部盘（含旧码流行）的匹配键：文本键 ∪ 已解析出的真实物理路径键。
   Set<String> discMatchKeysOf(VideoBookRow row) => _discKeys(_discsOf(row));
 
-  /// 这一行用着、但真实位置解析不了的盘的名字键（[titlesOnly] 时只看标题盘）。
-  Set<String> unresolvableDiscNamesOf(
-    VideoBookRow row, {
-    bool titlesOnly = false,
-  }) => <String>{
-    for (final DiscUnit disc
-        in titlesOnly ? originalsOf(row).titleDiscs.values : _discsOf(row))
-      if (discUnresolvable(disc)) discUnitNameKey(disc),
+  /// 这一行用着、但真实位置解析不了的整盘名字键（标题盘与 `.iso` 镜像盘）。
+  /// 文件夹形态的断开码流（无论盘根有无目录名，如 `Z:\BDMV\STREAM\99999.m2ts` 或
+  /// `X:\Other\BDMV\STREAM\99999.m2ts`）统一走 [unresolvableStreamFileNamesOf] 按具体
+  /// 码流名比对，只在候选盘列不出码流时按 [unresolvableStreamDiscFallbackOf] 兜底（BUG-6403）。
+  Set<String> unresolvableDiscNamesOf(VideoBookRow row) => <String>{
+    for (final DiscUnit disc in originalsOf(row).titleDiscs.values)
+      if (discUnresolvable(disc)) ...unresolvedDiscUnitNameKeys(disc),
+    for (final DiscUnit disc in originalsOf(row).streamDiscs.values)
+      if (discUnresolvable(disc) && isDiscImagePath(disc.rootPath))
+        ...unresolvedDiscUnitNameKeys(disc),
+  };
+
+  /// 这一行指着文件夹形态断开原盘码流时的码流名字键。
+  Set<String> unresolvableStreamFileNamesOf(VideoBookRow row) => <String>{
+    for (final String path in originalsOf(row).files)
+      if (discUnitForStreamFilePath(path) case final DiscUnit disc
+          when !isDiscImagePath(disc.rootPath) && discUnresolvable(disc))
+        ...unresolvedMediaFileNameKeys(path),
+  };
+
+  /// 这一行指着文件夹形态断开原盘码流时的整盘兜底键（仅在候选盘列不出码流时匹配）。
+  Set<String> unresolvableStreamDiscFallbackOf(VideoBookRow row) => <String>{
+    for (final String path in originalsOf(row).files)
+      if (discUnitForStreamFilePath(path) case final DiscUnit disc
+          when !isDiscImagePath(disc.rootPath) && discUnresolvable(disc))
+        ...unresolvedDiscUnitNameKeys(disc),
   };
 
   /// 要归档的 [row] 的全部比较键；它的文件与盘须已解析过。
   VideoOriginalKeys keysOf(VideoBookRow row) {
     final VideoOriginals originals = originalsOf(row);
+    final Set<String> files = <String>{
+      for (final String path in originals.files) ...<String>[
+        platformPathKey(path),
+        if (resolver.identityOf(path)?.key case final String real) real,
+      ],
+    };
+    final Set<String> titleDiscStreamNames = <String>{};
+    final Set<String> unlistedTitleDiscNames = <String>{};
+    for (final MapEntry<String, DiscUnit> entry
+        in originals.titleDiscs.entries) {
+      if (discUnresolvable(entry.value)) continue;
+      final List<String>? streams = _discStreams[entry.key];
+      if (streams == null) {
+        unlistedTitleDiscNames.addAll(
+          candidateDiscUnitNameKeys(
+            entry.value,
+            realDisc: _realDisc(entry.value),
+          ),
+        );
+      } else {
+        for (final String streamPath in streams) {
+          // 码流本身的文本键与真实键也纳入 files：即使音乐 MV 经直接指向 STREAM 目录的
+          // 别名引用该码流（路径里没有 BDMV/STREAM 结构），也能按真实文件键命中（BUG-6403）。
+          files.add(platformPathKey(streamPath));
+          if (resolver.identityOf(streamPath)?.key case final String real) {
+            files.add(real);
+          }
+          titleDiscStreamNames.addAll(
+            candidateMediaFileNameKeys(
+              streamPath,
+              realPath: resolver.identityOf(streamPath)?.key,
+            ),
+          );
+        }
+      }
+    }
     return (
-      files: <String>{
-        for (final String path in originals.files) ...<String>[
-          platformPathKey(path),
-          if (resolver.identityOf(path)?.key case final String real) real,
-        ],
-      },
+      files: files,
       fileNames: <String>{
         for (final String path in originals.files) ...fileNameKeys(path),
       },
       titleDiscs: titleDiscMatchKeysOf(row),
       titleDiscNames: _discNames(originals.titleDiscs.values),
+      titleDiscStreamNames: titleDiscStreamNames,
+      unlistedTitleDiscNames: unlistedTitleDiscNames,
       discs: discMatchKeysOf(row),
       discNames: _discNames(_discsOf(row)),
     );
   }
 
-  /// [path] 的名字键：路径上写的名字，和（末级是链接时）真实文件的名字。
-  Set<String> fileNameKeys(String path) => <String>{
-    mediaFileNameKey(path),
-    if (resolver.identityOf(path)?.key case final String real)
-      mediaFileNameKey(real),
-  };
-
-  /// [disc] 的名字键，口径同 [fileNameKeys]。
-  Set<String> discNameKeys(DiscUnit disc) => _discNames(<DiscUnit>[disc]);
+  /// [path] 的名字键：路径上写的名字、真身名字（末级是链接时）及无目录名盘码流的通配键。
+  Set<String> fileNameKeys(String path) => candidateMediaFileNameKeys(
+    path,
+    realPath: resolver.identityOf(path)?.key,
+  );
 
   Iterable<DiscUnit> _discsOf(VideoBookRow row) => <DiscUnit>[
     ...originalsOf(row).titleDiscs.values,
@@ -313,10 +387,8 @@ class _LibraryView {
   };
 
   Set<String> _discNames(Iterable<DiscUnit> discs) => <String>{
-    for (final DiscUnit disc in discs) ...<String>[
-      discUnitNameKey(disc),
-      if (_realDisc(disc) case final DiscUnit real) discUnitNameKey(real),
-    ],
+    for (final DiscUnit disc in discs)
+      ...candidateDiscUnitNameKeys(disc, realDisc: _realDisc(disc)),
   };
 
   DiscUnit? _realDisc(DiscUnit disc) {
@@ -342,6 +414,10 @@ Map<String, VideoArchiveUse> _withholdInUse(
     final Map<String, List<String>> usedBy = <String, List<String>>{};
     // 解析不了的盘按名字记（库文档「同一个文件的两条路径」）。
     final Map<String, List<String>> usedByName = <String, List<String>>{};
+    final Map<String, List<String>> usedByStreamFileName =
+        <String, List<String>>{};
+    final Map<String, List<String>> usedByUnlistedDisc =
+        <String, List<String>>{};
     for (final VideoBookRow row in library.rows) {
       if (row.archivedAt != null || targetUids.contains(row.bookUid)) continue;
       for (final String discKey in library.discMatchKeysOf(row)) {
@@ -350,12 +426,22 @@ Map<String, VideoArchiveUse> _withholdInUse(
       for (final String name in library.unresolvableDiscNamesOf(row)) {
         (usedByName[name] ??= <String>[]).add(row.bookUid);
       }
+      for (final String name in library.unresolvableStreamFileNamesOf(row)) {
+        (usedByStreamFileName[name] ??= <String>[]).add(row.bookUid);
+      }
+      for (final String key in library.unresolvableStreamDiscFallbackOf(row)) {
+        (usedByUnlistedDisc[key] ??= <String>[]).add(row.bookUid);
+      }
     }
     targets.removeWhere((VideoBookRow row) {
       final VideoOriginalKeys keys = library.keysOf(row);
       final Set<String> others = <String>{
         for (final String discKey in keys.titleDiscs) ...?usedBy[discKey],
         for (final String name in keys.titleDiscNames) ...?usedByName[name],
+        for (final String name in keys.titleDiscStreamNames)
+          ...?usedByStreamFileName[name],
+        for (final String key in keys.unlistedTitleDiscNames)
+          ...?usedByUnlistedDisc[key],
       };
       final int tracks = music.tracksUsing(row.bookUid, keys: keys).length;
       if (others.isEmpty && tracks == 0) return false;
@@ -373,11 +459,14 @@ Map<String, VideoArchiveUse> _withholdInUse(
 class _ArchiveWork {
   const _ArchiveWork({
     required this.resolver,
+    this.referenceGuard,
     this.targets = const <VideoBookRow>[],
     this.already = const <String>[],
     this.notArchivable = const <String>[],
     this.inUse = const <String, VideoArchiveUse>{},
-    this.files = const <String>[],
+    this.videos = const <String>[],
+    this.videoSources = const <String>[],
+    this.subtitles = const <String>[],
     this.discStreams = const <String>[],
     this.stillReferenced = const <String>{},
     this.unresolvableUids = const <String>{},
@@ -386,13 +475,22 @@ class _ArchiveWork {
   /// 这一次用过的真实位置，给删之前那次复核沿用。
   final RealPathResolver resolver;
 
+  /// 这一次建好的真实路径护栏，直接交给 [deleteLocalVideoFiles] 复用。
+  final LocalFileReferenceGuard? referenceGuard;
+
   final List<VideoBookRow> targets;
   final List<String> already;
   final List<String> notArchivable;
   final Map<String, VideoArchiveUse> inUse;
 
-  /// 要删的普通视频文件与它们的外挂字幕。
-  final List<String> files;
+  /// 要删的普通视频文件（不含归入 [discStreams] 的原盘码流）。
+  final List<String> videos;
+
+  /// 参与派生外挂字幕的视频文件（含未归入标题盘或同批归档的普通视频）。
+  final List<String> videoSources;
+
+  /// 要删的外挂字幕文件（仅从 [videoSources] 派生）。
+  final List<String> subtitles;
 
   /// 要删的原盘码流 / 镜像。
   final List<String> discStreams;
@@ -433,6 +531,7 @@ Future<_ArchiveWork> _resolveArchive(
     }
   }
   await library.resolveRealFileKeys(targets);
+  await library.listTargetDiscStreams(targets);
   final Map<String, VideoArchiveUse> inUse = targets.isEmpty
       ? const <String, VideoArchiveUse>{}
       : _withholdInUse(
@@ -451,49 +550,17 @@ Future<_ArchiveWork> _resolveArchive(
   final Set<String> targetUids = <String>{
     for (final VideoBookRow row in targets) row.bookUid,
   };
-  // 留下来的原盘标题还要播：直接指着码流 / 镜像文件的目标行不能把它的盘删掉（含真实路径别名，BUG-6384）。
-  final Set<String> keptDiscs = <String>{
-    for (final VideoBookRow row in library.rows)
-      if (row.archivedAt == null && !targetUids.contains(row.bookUid))
-        ...library.titleDiscMatchKeysOf(row),
-  };
-  final Set<String> keptDiscNames = <String>{
-    for (final VideoBookRow row in library.rows)
-      if (row.archivedAt == null && !targetUids.contains(row.bookUid))
-        ...library.unresolvableDiscNamesOf(row, titlesOnly: true),
-  };
   final List<String> ownFiles = <String>[
     for (final VideoBookRow row in targets) ...library.originalsOf(row).files,
   ];
-  final Set<String> textProtected = references.protectedLocalPaths(
-    archiving: targetUids,
-  );
-  // BUG-6384：除了路径文本相等，再解析真实物理路径（符号链接 / 目录链接 / 映射盘 / UNC）
-  // 比一次；任一幸存引用与候选指向同一物理文件就护住不删。
-  final Set<String> protectedRealKeys = <String>{};
-  final Set<String> protectedNames = <String>{};
-  await resolver.resolveAll(textProtected);
-  for (final String refPath in textProtected) {
-    final ResolvedPathIdentity id = await resolver.resolve(refPath);
-    switch (id.kind) {
-      case PathIdentityKind.resolved:
-        protectedRealKeys.add(id.key!);
-      case PathIdentityKind.unresolvable:
-        protectedNames.add(mediaFileNameKey(refPath));
-      case PathIdentityKind.missing:
-        break;
-    }
-  }
+  // BUG-6384 / BUG-6403：与删除条目共用同一套真实路径 + 断开引用名字护栏（含幸存原盘）。
+  final LocalFileReferenceGuard guard =
+      await LocalFileReferenceGuard.fromVideoLibrary(
+        references,
+        archiving: targetUids,
+        resolver: resolver,
+      );
   final Set<String> unresolvableUids = <String>{};
-
-  Future<bool> isProtected(String path) async {
-    if (textProtected.contains(platformPathKey(path))) return true;
-    final ResolvedPathIdentity id = await resolver.resolve(path);
-    return id.kind == PathIdentityKind.unresolvable ||
-        protectedRealKeys.contains(id.key) ||
-        library.fileNameKeys(path).any(protectedNames.contains);
-  }
-
   for (final VideoBookRow row in targets) {
     final VideoOriginals originals = library.originalsOf(row);
     final bool badDisc = originals.titleDiscs.values.any(
@@ -512,29 +579,15 @@ Future<_ArchiveWork> _resolveArchive(
     }
   }
 
-  final Set<String> stillReferenced = <String>{...textProtected};
+  final Set<String> stillReferenced = <String>{...guard.textKeys};
+  final List<String> videoFiles = <String>[];
   for (final String path in ownFiles) {
-    if (await isProtected(path)) {
+    if (await guard.isProtected(path)) {
       stillReferenced.add(platformPathKey(path));
-      continue;
-    }
-    if (discUnitForStreamFilePath(path) case final DiscUnit disc) {
-      final ResolvedPathIdentity discId = await resolveDiscUnitRealKey(
-        disc,
-        resolver,
-      );
-      if (keptDiscs.contains(discUnitKey(disc)) ||
-          discId.kind == PathIdentityKind.unresolvable ||
-          (discId.key != null && keptDiscs.contains(discId.key)) ||
-          library.discNameKeys(disc).any(keptDiscNames.contains)) {
-        stillReferenced.add(platformPathKey(path));
-      }
+    } else {
+      videoFiles.add(path);
     }
   }
-  final List<String> videoFiles = <String>[
-    for (final String path in ownFiles)
-      if (!stillReferenced.contains(platformPathKey(path))) path,
-  ];
   final Map<String, DiscUnit> discs = <String, DiscUnit>{
     for (final VideoBookRow row in targets)
       ...library.originalsOf(row).titleDiscs,
@@ -547,11 +600,13 @@ Future<_ArchiveWork> _resolveArchive(
   for (final DiscUnit disc in discs.values) {
     if (library.discUnresolvable(disc)) continue;
     final List<String> streams =
-        await listDiscStreamFiles(disc) ?? const <String>[];
+        library.cachedDiscStreams(disc) ??
+        await listDiscStreamFiles(disc) ??
+        const <String>[];
     await resolver.resolveAll(streams);
     for (final String path in streams) {
       final String textKey = platformPathKey(path);
-      if (await isProtected(path)) {
+      if (await guard.isProtected(path)) {
         stillReferenced.add(textKey);
         continue;
       }
@@ -562,30 +617,34 @@ Future<_ArchiveWork> _resolveArchive(
       }
     }
   }
-  final List<String> files = <String>[
+  final List<String> videos = <String>[
     for (final String path in videoFiles)
       if (!streamKeys.contains(platformPathKey(path)) &&
           !streamRealKeys.contains(resolver.identityOf(path)?.key))
         path,
   ];
-  final List<String> subtitles = await localVideoSidecarSubtitleCandidates(
+  final List<String> rawSubtitles = await localVideoSidecarSubtitleCandidates(
     videoFiles,
   );
-  await resolver.resolveAll(subtitles);
-  for (final String path in subtitles) {
-    if (await isProtected(path)) {
+  await resolver.resolveAll(rawSubtitles);
+  final List<String> subtitles = <String>[];
+  for (final String path in rawSubtitles) {
+    if (await guard.isProtected(path)) {
       stillReferenced.add(platformPathKey(path));
     } else {
-      files.add(path);
+      subtitles.add(path);
     }
   }
   return _ArchiveWork(
     resolver: resolver,
+    referenceGuard: guard,
     targets: targets,
     already: already,
     notArchivable: notArchivable,
     inUse: inUse,
-    files: files,
+    videos: videos,
+    videoSources: videoFiles,
+    subtitles: subtitles,
     discStreams: discStreams,
     stillReferenced: stillReferenced,
     unresolvableUids: unresolvableUids,
@@ -609,13 +668,24 @@ Future<VideoArchiveResult> archiveVideoBooks({
   );
   _ArchiveWork work = first;
   LocalFileDeleteReport report = const LocalFileDeleteReport();
-  final List<String> announced = <String>[...first.files, ...first.discStreams];
+  final List<String> announced = <String>[
+    ...first.videos,
+    ...first.subtitles,
+    ...first.discStreams,
+  ];
   if (announced.isNotEmpty) {
+    final Map<String, String> announcedRealKeys = <String, String>{
+      for (final String path in announced)
+        if (first.resolver.identityOf(path) case final ResolvedPathIdentity id
+            when id.kind == PathIdentityKind.resolved && id.key != null)
+          platformPathKey(path): id.key!,
+    };
     await _runHook(
       'beforeDelete',
       () => localFileHooks?.beforeDelete?.call(announced),
     );
-    // 见库文档「删之前再核一次」。挂钩没通知过的文件（刚冒出来的码流）也不删。
+    // 见库文档「删之前再核一次」。挂钩没通知过的文件（刚冒出来的码流）或挂钩期间链接
+    // 改指到另一份物理位置的文件一律不删（BUG-6403）。
     work = await _resolveArchive(
       database,
       first.targets.map((VideoBookRow row) => row.bookUid),
@@ -625,20 +695,53 @@ Future<VideoArchiveResult> archiveVideoBooks({
           ...VideoOriginals.of(row).files,
           for (final DiscUnit disc in VideoOriginals.of(row).titleDiscs.values)
             disc.rootPath,
+          for (final DiscUnit disc in VideoOriginals.of(row).streamDiscs.values)
+            disc.rootPath,
         ],
       ]),
     );
-    final Set<String> announcedKeys = announced.map(platformPathKey).toSet();
-    bool stillAgreed(String path) =>
-        announcedKeys.contains(platformPathKey(path));
+    bool stillAgreed(String path) {
+      final String? firstReal = announcedRealKeys[platformPathKey(path)];
+      if (firstReal == null) return false;
+      final ResolvedPathIdentity? now = work.resolver.identityOf(path);
+      return now != null &&
+          now.kind == PathIdentityKind.resolved &&
+          now.key == firstReal;
+    }
+
+    final List<String> agreedVideos = work.videos
+        .where(stillAgreed)
+        .toList(growable: false);
+    final List<String> agreedVideoSources = work.videoSources
+        .where(stillAgreed)
+        .toList(growable: false);
+    // 字幕只从复核后仍确认要删的视频重新派生：若挂钩期间仅视频链接改指别处而被撤回，
+    // 它的外挂字幕也一并保留，不孤立删除（BUG-6403）。
+    final List<String> agreedSubtitles = agreedVideoSources.isEmpty
+        ? const <String>[]
+        : <String>[
+            for (final String path
+                in work.referenceGuard == null
+                    ? await localVideoSidecarSubtitleCandidates(
+                        agreedVideoSources,
+                      )
+                    : await work.referenceGuard!.filterDeletable(
+                        await localVideoSidecarSubtitleCandidates(
+                          agreedVideoSources,
+                        ),
+                      ))
+              if (stillAgreed(path)) path,
+          ];
     report =
         (await deleteLocalVideoFiles(
-          candidates: work.files.where(stillAgreed),
+          candidates: <String>[...agreedVideos, ...agreedSubtitles],
           stillReferenced: work.stillReferenced,
+          referenceGuard: work.referenceGuard,
         )).merge(
           await deleteLocalVideoFiles(
             candidates: work.discStreams.where(stillAgreed),
             stillReferenced: work.stillReferenced,
+            referenceGuard: work.referenceGuard,
             clearReadOnly: true,
           ),
         );

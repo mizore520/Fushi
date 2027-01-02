@@ -17,6 +17,8 @@ import 'package:fushi_engine/media/video/scraper/collection_member_policy.dart'
     show multiMemberCollectionIdByVideoUid;
 import 'package:fushi_engine/media/video/disc/disc_format.dart'
     show isDiscMemberPath;
+import 'package:fushi_engine/media/video/disc/disc_streams.dart'
+    show DiscUnit, discUnitForStreamFilePath;
 import 'package:fushi_engine/media/video/subtitle/asr_proofread/video_subtitle_disc_outputs.dart'
     show deleteVideoSubtitleDiscOutputs;
 import 'package:fushi_engine/media/video/subtitle/asr_proofread/video_subtitle_pipeline.dart'
@@ -25,6 +27,8 @@ import 'package:fushi_engine/media/video/video_local_files.dart';
 import 'package:fushi_engine/media/video/progress/video_progress_store.dart';
 import 'package:fushi_engine/media/video/video_path_migration.dart';
 import 'package:fushi_engine/media/video/video_storage.dart';
+import 'package:fushi_engine/storage/real_path_resolver.dart'
+    show RealPathResolver;
 import 'package:fushi_engine/sync/deletion_propagation.dart';
 import 'package:fushi_engine/media/video/video_playback_settings_store.dart';
 import 'package:fushi_engine/foundation/engine_log.dart';
@@ -1262,32 +1266,45 @@ class VideoBookRepository {
         );
       }
       if (deletesLocalFiles) {
-        final Set<String> stillReferenced = (await readFileReferences())
-            .protectedLocalPaths();
-        final List<String> videoCandidates = <String>[
-          for (final snapshot in deleted)
-            for (final String path in localVideoFileCandidates(
-              videoPath: snapshot.videoPath,
-              playlistJson: snapshot.playlistJson,
-            ))
-              if (!stillReferenced.contains(platformPathKey(path))) path,
-        ];
+        final RealPathResolver resolver = RealPathResolver();
+        final LocalFileReferenceGuard guard =
+            await LocalFileReferenceGuard.fromVideoLibrary(
+              await readFileReferences(),
+              resolver: resolver,
+            );
+        final List<String> videoCandidates = await guard
+            .filterDeletable(<String>[
+              for (final snapshot in deleted)
+                ...localVideoFileCandidates(
+                  videoPath: snapshot.videoPath,
+                  playlistJson: snapshot.playlistJson,
+                ),
+            ]);
         // 视频旁的外挂字幕跟着视频走（BUG-2565）：勾了「同时删除本地文件」却把
         // `<同名>.ja.srt` 留在用户目录里，下次扫描/导入同一目录还会被当成孤儿
         // 字幕认领。候选只从**已过护栏、确定要删**的视频文件派生——视频本身被
         // 护栏挡下（还有别的行引用同一文件）时，它的字幕当然也一条都不碰。
+        final List<String> rawSubtitles =
+            await localVideoSidecarSubtitleCandidates(
+              videoCandidates,
+              onVideoDone: onReclaimProgress == null
+                  ? null
+                  : (int done) => report(
+                      reclaimSteps + scaled(done, videoCandidates.length),
+                    ),
+            );
         final List<String> candidates = <String>[
           ...videoCandidates,
-          for (final String path in await localVideoSidecarSubtitleCandidates(
-            videoCandidates,
-            onVideoDone: onReclaimProgress == null
-                ? null
-                : (int done) => report(
-                    reclaimSteps + scaled(done, videoCandidates.length),
-                  ),
-          ))
-            if (!stillReferenced.contains(platformPathKey(path))) path,
+          ...await guard.filterDeletable(rawSubtitles),
         ];
+        // 记下通知挂钩前每个候选的真实物理位置；若等待挂钩期间目录链接被改指向另一份文件、
+        // 或原本缺失的路径新冒出了文件，复核必须拒绝删除（BUG-6403）。
+        final Map<String, String> announcedRealKeys = <String, String>{
+          for (final String path in candidates)
+            if (resolver.identityOf(path) case final ResolvedPathIdentity id
+                when id.kind == PathIdentityKind.resolved && id.key != null)
+              platformPathKey(path): id.key!,
+        };
         report(reclaimSteps + n);
         if (candidates.isNotEmpty) {
           await _db.flushCommitsToDisk();
@@ -1297,14 +1314,55 @@ class VideoBookRepository {
             'beforeDelete',
             () => localFileHooks?.beforeDelete?.call(candidates),
           );
+          // 等挂钩期间后台可能又入库了引用同一文件的新条目，删前再核一次（与归档同口径）。
+          final LocalFileReferenceGuard rechecked =
+              await LocalFileReferenceGuard.fromVideoLibrary(
+                await readFileReferences(),
+                resolver: resolver.recheck(<String>[
+                  ...candidates,
+                  for (final String path in candidates)
+                    if (discUnitForStreamFilePath(path) case final DiscUnit d)
+                      d.rootPath,
+                ]),
+              );
+          bool samePhysicalTarget(String path) {
+            final String? firstReal = announcedRealKeys[platformPathKey(path)];
+            if (firstReal == null) return false;
+            final ResolvedPathIdentity? now = rechecked.resolver.identityOf(
+              path,
+            );
+            return now != null &&
+                now.kind == PathIdentityKind.resolved &&
+                now.key == firstReal;
+          }
+
+          final List<String> recheckedVideos = <String>[
+            for (final String path in await rechecked.filterDeletable(
+              videoCandidates,
+            ))
+              if (samePhysicalTarget(path)) path,
+          ];
+          final List<String> recheckedSubtitles = recheckedVideos.isEmpty
+              ? const <String>[]
+              : <String>[
+                  for (final String path in await rechecked.filterDeletable(
+                    await localVideoSidecarSubtitleCandidates(recheckedVideos),
+                  ))
+                    if (samePhysicalTarget(path)) path,
+                ];
+          final List<String> finalCandidates = <String>[
+            ...recheckedVideos,
+            ...recheckedSubtitles,
+          ];
           final LocalFileDeleteReport deleteReport =
               await deleteLocalVideoFiles(
-                candidates: candidates,
-                stillReferenced: stillReferenced,
+                candidates: finalCandidates,
+                stillReferenced: rechecked.textKeys,
+                referenceGuard: rechecked,
                 onCandidateDone: onReclaimProgress == null
                     ? null
                     : (int done) => report(
-                        reclaimSteps + n + scaled(done, candidates.length),
+                        reclaimSteps + n + scaled(done, finalCandidates.length),
                       ),
               );
           for (final LocalFileDeleteFailure failure in deleteReport.failures) {

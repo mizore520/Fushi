@@ -2394,6 +2394,7 @@ class VideoDownloadPipelineService
     String jobId, {
     required bool deleteFiles,
     bool deleteBackendPayload = true,
+    bool protectLibraryReferences = false,
   }) => downloadJobWrites.runReentrant(
     jobId,
     () => _withJobHandoff(
@@ -2402,6 +2403,7 @@ class VideoDownloadPipelineService
         jobId,
         deleteFiles: deleteFiles,
         deleteBackendPayload: deleteBackendPayload,
+        protectLibraryReferences: protectLibraryReferences,
       ),
     ),
   );
@@ -2410,6 +2412,7 @@ class VideoDownloadPipelineService
     String jobId, {
     required bool deleteFiles,
     required bool deleteBackendPayload,
+    required bool protectLibraryReferences,
   }) async {
     _failEarlyImportRequest(
       jobId,
@@ -2511,6 +2514,7 @@ class VideoDownloadPipelineService
         deleteFiles: deleteFiles,
         pathMappings: pathMappings,
         backendTorrent: backendTorrent,
+        protectLibraryReferences: protectLibraryReferences,
       );
     } finally {
       // The durable row is gone either way, including when files survived, so

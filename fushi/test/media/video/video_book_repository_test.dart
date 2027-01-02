@@ -13,6 +13,8 @@ import 'package:fushi_engine/media/video/dvd/dvd_title_path.dart'
 import 'package:fushi_engine/media/video/subtitle/asr_proofread/video_subtitle_pipeline.dart'
     show videoSubtitleJobId, videoSubtitleJobsRootUnder;
 import 'package:fushi_engine/media/video/video_book_repository.dart';
+import 'package:fushi_engine/media/video/video_local_files.dart'
+    show LocalVideoFileDeleteHooks;
 import 'package:fushi_engine/media/video/video_playback_settings_store.dart';
 import 'package:fushi_engine/sync/deletion_propagation.dart';
 import 'package:fushi_audio/fushi_audio.dart';
@@ -1125,6 +1127,403 @@ void main() {
 
       expect(File(p.join(dir.path, 'ep01.ja.srt')).existsSync(), isFalse);
       expect(File(p.join(dir.path, 'ep02.ja.srt')).existsSync(), isFalse);
+    });
+
+    test('BUG-6403：目录链接造两条路径入库同一文件，删一套后另一套视频与字幕仍在', () async {
+      final FushiDatabase db = FushiDatabase.forTesting(
+        NativeDatabase.memory(),
+      );
+      addTearDown(db.close);
+      final VideoBookRepository repo = VideoBookRepository(db);
+      final Directory root = await Directory.systemTemp.createTemp(
+        'fushi_del_link_',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final Directory realDir = Directory(p.join(root.path, 'share'))
+        ..createSync();
+      final File video = File(p.join(realDir.path, 'ep01.mkv'))
+        ..writeAsStringSync('video');
+      final File sub = File(p.join(realDir.path, 'ep01.ja.srt'))
+        ..writeAsStringSync('sub');
+      final String aliasDir = p.join(root.path, 'alias');
+      Link(aliasDir).createSync(realDir.path);
+      final String aliasVideo = p.join(aliasDir, 'ep01.mkv');
+
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/real',
+          title: 'real',
+          videoPath: rootRegistry.toStored(video.path),
+        ),
+      );
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/alias',
+          title: 'alias',
+          videoPath: rootRegistry.toStored(aliasVideo),
+        ),
+      );
+
+      final List<String> announced = <String>[];
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/alias'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+        localFileHooks: LocalVideoFileDeleteHooks(
+          beforeDelete: (List<String> c) async => announced.addAll(c),
+        ),
+      );
+
+      expect(await repo.getByBookUid('video/alias'), isNull);
+      expect(announced, isEmpty, reason: '视频已被真实路径护栏挡下，不通知 hook 也不删');
+      expect(video.existsSync(), isTrue);
+      expect(sub.existsSync(), isTrue);
+    });
+
+    test('BUG-6403：幸存行经目录链接手动挂着被删视频旁的字幕 → 字幕保留，视频照常删', () async {
+      final FushiDatabase db = FushiDatabase.forTesting(
+        NativeDatabase.memory(),
+      );
+      addTearDown(db.close);
+      final VideoBookRepository repo = VideoBookRepository(db);
+      final Directory root = await Directory.systemTemp.createTemp(
+        'fushi_del_sub_link_',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final Directory realDir = Directory(p.join(root.path, 'share'))
+        ..createSync();
+      final File ep1 = File(p.join(realDir.path, 'ep01.mkv'))
+        ..writeAsStringSync('v1');
+      final File ep1Sub = File(p.join(realDir.path, 'ep01.srt'))
+        ..writeAsStringSync('s1');
+      final File ep2 = File(p.join(realDir.path, 'ep02.mkv'))
+        ..writeAsStringSync('v2');
+      final String aliasDir = p.join(root.path, 'alias');
+      Link(aliasDir).createSync(realDir.path);
+
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/ep01',
+          title: 'ep01',
+          videoPath: rootRegistry.toStored(ep1.path),
+        ),
+      );
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/ep02',
+          title: 'ep02',
+          videoPath: rootRegistry.toStored(ep2.path),
+          subtitleSource: Value<StoredSubtitleSource?>(
+            storedSubtitleSourceOrNull(p.join(aliasDir, 'ep01.srt')),
+          ),
+        ),
+      );
+
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/ep01'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+      );
+
+      expect(ep1.existsSync(), isFalse);
+      expect(ep1Sub.existsSync(), isTrue, reason: '幸存行经目录链接引用该字幕，绝不删');
+    });
+
+    test('BUG-6403：幸存引用的目录链接已断开 → 末级名相同时不删视频与字幕，不同名不挡', () async {
+      final FushiDatabase db = FushiDatabase.forTesting(
+        NativeDatabase.memory(),
+      );
+      addTearDown(db.close);
+      final VideoBookRepository repo = VideoBookRepository(db);
+      final Directory root = await Directory.systemTemp.createTemp(
+        'fushi_del_broken_',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final Directory shareDir = Directory(p.join(root.path, 'share'))
+        ..createSync();
+      final File keep = File(p.join(shareDir.path, 'Movie.mkv'))
+        ..writeAsStringSync('keep');
+      final File keepSub = File(p.join(shareDir.path, 'Movie.srt'))
+        ..writeAsStringSync('sub');
+      final File drop = File(p.join(shareDir.path, 'Free.mkv'))
+        ..writeAsStringSync('drop');
+      final File dropSub = File(p.join(shareDir.path, 'Free.srt'))
+        ..writeAsStringSync('dropSub');
+
+      final Directory drive = Directory(p.join(root.path, 'drive-target'))
+        ..createSync();
+      final String mount = p.join(root.path, 'Z');
+      Link(mount).createSync(drive.path);
+      drive.deleteSync();
+
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/share-movie',
+          title: 'movie',
+          videoPath: rootRegistry.toStored(keep.path),
+        ),
+      );
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/share-free',
+          title: 'free',
+          videoPath: rootRegistry.toStored(drop.path),
+        ),
+      );
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/z-movie',
+          title: 'z-movie',
+          videoPath: rootRegistry.toStored(
+            p.join(mount, 'Movies', 'movie.MKV'),
+          ),
+        ),
+      );
+
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/share-movie', 'video/share-free'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+      );
+
+      expect(keep.existsSync(), isTrue, reason: '断开链接同末级名，保守不删');
+      expect(keepSub.existsSync(), isTrue);
+      expect(drop.existsSync(), isFalse, reason: '末级名不同的不受影响');
+      expect(dropSub.existsSync(), isFalse);
+    });
+
+    test('BUG-6403：等 beforeDelete 期间经目录链接新入库同一文件 → 复核挡住不删', () async {
+      final FushiDatabase db = FushiDatabase.forTesting(
+        NativeDatabase.memory(),
+      );
+      addTearDown(db.close);
+      final VideoBookRepository repo = VideoBookRepository(db);
+      final Directory root = await Directory.systemTemp.createTemp(
+        'fushi_del_recheck_',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final Directory realDir = Directory(p.join(root.path, 'share'))
+        ..createSync();
+      final File video = File(p.join(realDir.path, 'ep01.mkv'))
+        ..writeAsStringSync('video');
+      final File subtitle = File(p.join(realDir.path, 'ep01.srt'))
+        ..writeAsStringSync('sub');
+      final String aliasDir = p.join(root.path, 'alias');
+      Link(aliasDir).createSync(realDir.path);
+
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/first',
+          title: 'first',
+          videoPath: rootRegistry.toStored(video.path),
+        ),
+      );
+
+      LocalFileDeleteReport? afterReport;
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/first'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+        localFileHooks: LocalVideoFileDeleteHooks(
+          beforeDelete: (_) async {
+            await db.upsertVideoBook(
+              VideoBooksCompanion.insert(
+                bookUid: 'video/late-alias',
+                title: 'late-alias',
+                videoPath: rootRegistry.toStored(p.join(aliasDir, 'ep01.mkv')),
+              ),
+            );
+          },
+          afterDelete: (LocalFileDeleteReport report) async =>
+              afterReport = report,
+        ),
+      );
+
+      expect(afterReport?.removed, isEmpty);
+      expect(video.existsSync(), isTrue);
+      expect(subtitle.existsSync(), isTrue, reason: '视频在复核中被新引用挡下时，它的外挂字幕也不删');
+    });
+
+    test('BUG-6403：Windows 断开的 X:\\BDMV 挡住删旧码流行对同名码流的删除', () async {
+      final FushiDatabase db = FushiDatabase.forTesting(
+        NativeDatabase.memory(),
+      );
+      addTearDown(db.close);
+      final VideoBookRepository repo = VideoBookRepository(db);
+      final Directory root = await Directory.systemTemp.createTemp(
+        'fushi_del_root_bd_',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final File streamFile = File(
+        p.join(root.path, 'Show', 'BD', 'BDMV', 'STREAM', '00011.m2ts'),
+      )..createSync(recursive: true);
+      streamFile.writeAsStringSync('stream');
+      final String freeDrive = 'ZYXWVUTSRQPONMLKJIHG'
+          .split('')
+          .firstWhere((String letter) => !Directory('$letter:\\').existsSync());
+
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/legacy-stream',
+          title: 'stream',
+          videoPath: rootRegistry.toStored(streamFile.path),
+        ),
+      );
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/x-root-bd',
+          title: 'root-bd',
+          videoPath: rootRegistry.toStored(
+            '$freeDrive:\\BDMV\\PLAYLIST\\00001.mpls',
+          ),
+        ),
+      );
+
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/legacy-stream'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+      );
+
+      expect(streamFile.existsSync(), isTrue, reason: '断开的盘符根原盘可能就是这张盘');
+    }, testOn: 'windows');
+
+    test('BUG-6403：等 beforeDelete 期间目录链接改指另一份文件 → 复核发现真实位置已变，不删新目标', () async {
+      final FushiDatabase db = FushiDatabase.forTesting(
+        NativeDatabase.memory(),
+      );
+      addTearDown(db.close);
+      final VideoBookRepository repo = VideoBookRepository(db);
+      final Directory root = await Directory.systemTemp.createTemp(
+        'fushi_del_retarget_',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final Directory dirA = Directory(p.join(root.path, 'A'))..createSync();
+      final Directory dirB = Directory(p.join(root.path, 'B'))..createSync();
+      final File videoA = File(p.join(dirA.path, 'ep01.mkv'))
+        ..writeAsStringSync('A');
+      final File subA = File(p.join(dirA.path, 'ep01.srt'))
+        ..writeAsStringSync('subA');
+      final File videoB = File(p.join(dirB.path, 'ep01.mkv'))
+        ..writeAsStringSync('B');
+      final File subB = File(p.join(dirB.path, 'ep01.srt'))
+        ..writeAsStringSync('subB');
+      final String aliasDir = p.join(root.path, 'alias');
+      Link(aliasDir).createSync(dirA.path);
+
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/via-alias',
+          title: 'via-alias',
+          videoPath: rootRegistry.toStored(p.join(aliasDir, 'ep01.mkv')),
+        ),
+      );
+
+      LocalFileDeleteReport? afterReport;
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/via-alias'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+        localFileHooks: LocalVideoFileDeleteHooks(
+          beforeDelete: (_) async {
+            Link(aliasDir).updateSync(dirB.path);
+          },
+          afterDelete: (LocalFileDeleteReport report) async =>
+              afterReport = report,
+        ),
+      );
+
+      expect(afterReport?.removed, isEmpty);
+      expect(videoA.existsSync(), isTrue);
+      expect(subA.existsSync(), isTrue);
+      expect(videoB.existsSync(), isTrue, reason: '链接改指到 B 后绝不能删掉 B 的文件');
+      expect(subB.existsSync(), isTrue);
+    });
+
+    test('BUG-6403：受管副本区域内的文件参与幸存引用保护，且经区域外目录链接指向受管副本时不越权删除', () async {
+      final FushiDatabase db = FushiDatabase.forTesting(
+        NativeDatabase.memory(),
+      );
+      addTearDown(db.close);
+      final Directory root = await Directory.systemTemp.createTemp(
+        'fushi_del_ledger_',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final String support = p.join(root.path, 'support');
+      final String documents = p.join(root.path, 'documents');
+      Directory(support).createSync();
+      Directory(documents).createSync();
+      rootRegistry.registerRoots(
+        StorageRootTable(
+          <StorageRootId, String>{
+            StorageRootId.support: support,
+            StorageRootId.documents: documents,
+          },
+          managedAreas: ManagedAreaTable(const <ManagedArea>[
+            ManagedArea(
+              kPickedVideoCopiesArea,
+              StorageRootId.support,
+              'imported_videos',
+            ),
+            ManagedArea(
+              kInboxImportsArea,
+              StorageRootId.documents,
+              'inbox_imports',
+            ),
+          ]),
+        ),
+      );
+      addTearDown(rootRegistry.reset);
+
+      final File managedCopy = File(
+        p.join(support, 'imported_videos', 'book_a', '0', 'ep01.mkv'),
+      )..createSync(recursive: true);
+      managedCopy.writeAsStringSync('managed-copy');
+      final String aliasDir = p.join(root.path, 'alias_managed');
+      Link(aliasDir).createSync(managedCopy.parent.path);
+
+      final VideoBookRepository repo = VideoBookRepository(db);
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/managed-owner',
+          title: 'managed-owner',
+          videoPath: rootRegistry.toStored(managedCopy.path),
+        ),
+      );
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/outside-alias',
+          title: 'outside-alias',
+          videoPath: rootRegistry.toStored(p.join(aliasDir, 'ep01.mkv')),
+        ),
+      );
+
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/outside-alias'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+      );
+      expect(managedCopy.existsSync(), isTrue, reason: '幸存受管副本不得被经别名删除');
+
+      // 即使没有任何幸存行，经区域外目录链接指向受管区域内的文件也不得越过 ManagedFileKeeper 删除。
+      await repo.deleteVideoBooks(<String>['video/managed-owner']);
+      await db.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/outside-alias-only',
+          title: 'outside-alias-only',
+          videoPath: rootRegistry.toStored(p.join(aliasDir, 'ep01.mkv')),
+        ),
+      );
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/outside-alias-only'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+      );
+      expect(
+        managedCopy.existsSync(),
+        isTrue,
+        reason: '受管区域内文件只能由 ManagedFileKeeper 回收',
+      );
     });
   });
 

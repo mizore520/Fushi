@@ -68,10 +68,13 @@ bool isDiscStreamFilePath(String path) {
       .split(RegExp(r'[\\/]+'))
       .where((String s) => s.isNotEmpty)
       .toList(growable: false);
-  if (parts.length < 3) return false;
+  if (parts.length < 2) return false;
   final String extension = p.extension(parts.last).toLowerCase();
   final String parent = parts[parts.length - 2].toUpperCase();
-  if (extension == '.vob') return parent == 'VIDEO_TS';
+  if (extension == '.vob') {
+    return parent == 'VIDEO_TS' &&
+        (parts.length >= 3 || path.startsWith('/') || path.startsWith(r'\'));
+  }
   if (extension == '.ssif') {
     return parts.length >= 4 &&
         parent == 'SSIF' &&
@@ -79,7 +82,9 @@ bool isDiscStreamFilePath(String path) {
         parts[parts.length - 4].toUpperCase() == 'BDMV';
   }
   if (extension != '.m2ts') return false;
-  return parent == 'STREAM' && parts[parts.length - 3].toUpperCase() == 'BDMV';
+  return parts.length >= 3 &&
+      parent == 'STREAM' &&
+      parts[parts.length - 3].toUpperCase() == 'BDMV';
 }
 
 /// 从盘内流文件路径（[isDiscStreamFilePath]）反推盘根；不是流文件返回 null。纯函数，

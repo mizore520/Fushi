@@ -208,4 +208,136 @@ void main() {
     expect(own.readAsStringSync(), 'mine');
     expect(uploads.listSync(), isEmpty);
   });
+
+  test('BUG-6403：另一条记录经目录链接指向同一上传副本：删上传条目不递归删目录也不删文件', () async {
+    await upload(idA, '01.mkv', 'A');
+    final File uploaded = await fileOf(idA);
+    final String aliasDir = p.join(tmp.path, 'alias_uploads');
+    Link(aliasDir).createSync(uploaded.parent.path);
+    await db.upsertVideoBook(
+      VideoBooksCompanion.insert(
+        bookUid: idB,
+        title: idB,
+        videoPath: rootRegistry.toStored(p.join(aliasDir, '01.mkv')),
+      ),
+    );
+
+    await svc.videos.deleteVideo(idA);
+
+    expect(uploaded.existsSync(), isTrue);
+    expect(uploaded.readAsStringSync(), 'A');
+  });
+
+  test('BUG-6403：上传目录本身被换成指向用户目录的链接时，删上传条目绝不越界删用户原件', () async {
+    final Directory userDir = Directory(p.join(tmp.path, 'user_movies'))
+      ..createSync();
+    final File userA = File(p.join(userDir.path, 'A.mkv'))
+      ..writeAsStringSync('user-A');
+    final File userB = File(p.join(userDir.path, 'B.mkv'))
+      ..writeAsStringSync('user-B');
+    final String linkDir = p.join(uploads.path, legacyDirName);
+    Link(linkDir).createSync(userDir.path);
+    await db.upsertVideoBook(
+      VideoBooksCompanion.insert(
+        bookUid: idA,
+        title: idA,
+        videoPath: rootRegistry.toStored(p.join(linkDir, 'A.mkv')),
+      ),
+    );
+    await db.upsertVideoBook(
+      VideoBooksCompanion.insert(
+        bookUid: idB,
+        title: idB,
+        videoPath: rootRegistry.toStored(userB.path),
+      ),
+    );
+
+    await svc.videos.deleteVideo(idA);
+
+    expect(userA.existsSync(), isTrue, reason: '不得穿过目录链接删除受管目录外的原件');
+    expect(userA.readAsStringSync(), 'user-A');
+    expect(userB.existsSync(), isTrue);
+    expect(userB.readAsStringSync(), 'user-B');
+  });
+
+  test('BUG-6403：旧共用目录里别的条目经目录链接引用目标文件名与旧文件时，重传换新目录不覆盖也不删旧文件', () async {
+    final File oldA = await seedLegacy(idA, 'frieren.mkv', 'A-old');
+    final File fileB = File(p.join(oldA.parent.path, 'kusuriya.mkv'))
+      ..writeAsStringSync('B-real');
+    final String aliasDir = p.join(tmp.path, 'alias_legacy');
+    Link(aliasDir).createSync(oldA.parent.path);
+    await db.upsertVideoBook(
+      VideoBooksCompanion.insert(
+        bookUid: idB,
+        title: idB,
+        videoPath: rootRegistry.toStored(p.join(aliasDir, 'kusuriya.mkv')),
+      ),
+    );
+    await db.upsertVideoBook(
+      VideoBooksCompanion.insert(
+        bookUid: 'video/alias-holder',
+        title: 'alias-holder',
+        videoPath: rootRegistry.toStored(p.join(aliasDir, 'frieren.mkv')),
+      ),
+    );
+
+    await upload(idA, 'kusuriya.mkv', 'A-new');
+
+    final File now = await fileOf(idA);
+    expect(p.equals(now.parent.path, oldA.parent.path), isFalse);
+    expect(now.readAsStringSync(), 'A-new');
+    expect(fileB.readAsStringSync(), 'B-real', reason: '经目录链接引用的文件不被覆盖');
+    expect(oldA.existsSync(), isTrue, reason: '旧文件仍被另一行经目录链接引用，绝不删');
+    expect(oldA.readAsStringSync(), 'A-old');
+  });
+
+  test('BUG-6403：新版哈希目录被替换成指向用户目录的链接时，重传分配新槽位目录不覆盖用户原件且后续可正常清理', () async {
+    await upload(idA, '01.mkv', 'A-v1');
+    final Directory hashedDir = (await fileOf(idA)).parent;
+    hashedDir.deleteSync(recursive: true);
+
+    final Directory userDir = Directory(p.join(tmp.path, 'user_hashed'))
+      ..createSync();
+    final File userFile = File(p.join(userDir.path, '01.mkv'))
+      ..writeAsStringSync('user-original');
+    Link(hashedDir.path).createSync(userDir.path);
+
+    await upload(idA, '01.mkv', 'A-v2');
+
+    final File now = await fileOf(idA);
+    expect(p.equals(now.parent.path, hashedDir.path), isFalse);
+    expect(now.readAsStringSync(), 'A-v2');
+    expect(
+      userFile.readAsStringSync(),
+      'user-original',
+      reason: '重传绝不回退到链接化的原哈希目录覆盖用户原件',
+    );
+
+    await svc.videos.deleteVideo(idA);
+    expect(now.parent.existsSync(), isFalse, reason: '新分配的槽位目录删条目时正常回收');
+    expect(userFile.readAsStringSync(), 'user-original');
+  });
+
+  test('BUG-6403：新版哈希目录内有别的条目经目录链接引用同名文件时，重传分配新槽位目录不覆盖', () async {
+    await upload(idA, 'frieren.mkv', 'A-v1');
+    final Directory hashedDir = (await fileOf(idA)).parent;
+    final File otherFile = File(p.join(hashedDir.path, 'shared.mkv'))
+      ..writeAsStringSync('other-content');
+    final String aliasDir = p.join(tmp.path, 'alias_hashed');
+    Link(aliasDir).createSync(hashedDir.path);
+    await db.upsertVideoBook(
+      VideoBooksCompanion.insert(
+        bookUid: idB,
+        title: idB,
+        videoPath: rootRegistry.toStored(p.join(aliasDir, 'shared.mkv')),
+      ),
+    );
+
+    await upload(idA, 'shared.mkv', 'A-v2');
+
+    final File now = await fileOf(idA);
+    expect(p.equals(now.parent.path, hashedDir.path), isFalse);
+    expect(now.readAsStringSync(), 'A-v2');
+    expect(otherFile.readAsStringSync(), 'other-content');
+  });
 }

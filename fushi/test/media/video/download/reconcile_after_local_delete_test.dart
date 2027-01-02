@@ -6,6 +6,7 @@ library;
 import 'dart:io';
 
 import 'package:fushi_engine/media/video/library/video_download_job_records.dart';
+import 'package:fushi_engine/media/video/library/video_download_path_mapping.dart';
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -553,5 +554,240 @@ void main() {
       );
       expect(called, isFalse);
     });
+
+    test('BUG-6403：删条目触发下载任务整删对账时，另一条幸存行经目录链接引用的已落位字幕不被删', () async {
+      final Directory realDir = Directory(p.join(tmp.path, 'real'))
+        ..createSync();
+      final File ep1 = File(p.join(realDir.path, 'ep01.mkv'))
+        ..writeAsStringSync('v1');
+      final File ep1Sub = File(p.join(realDir.path, 'ep01.srt'))
+        ..writeAsStringSync('sub');
+      final File ep2 = File(p.join(realDir.path, 'ep02.mkv'))
+        ..writeAsStringSync('v2');
+      final String aliasDir = p.join(tmp.path, 'alias');
+      Link(aliasDir).createSync(realDir.path);
+
+      await insertJob(
+        'job-sub',
+        lifecycle: VideoDownloadJobLifecycle.completed,
+      );
+      await insertFile('job-sub', ep1, index: 0);
+      final int ep1FileId = (await db.getVideoDownloadJobFiles(
+        'job-sub',
+      )).single.id;
+      final int now = DateTime.now().millisecondsSinceEpoch;
+      await db.upsertVideoDownloadJobSubtitle(
+        VideoDownloadJobSubtitlesCompanion.insert(
+          subtitleId: 'sub-placed',
+          jobId: 'job-sub',
+          jobFileId: Value<int?>(ep1FileId),
+          provider: 'jimaku',
+          finalPath: Value<StoredPath?>(
+            rootRegistry.toStoredNullable(ep1Sub.path),
+          ),
+          status: const Value<String>(VideoDownloadJobSubtitleStatus.placed),
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      await insertVideo('video/ep01', ep1.path);
+      await repo.database.upsertVideoBook(
+        VideoBooksCompanion.insert(
+          bookUid: 'video/ep02',
+          title: 'ep02',
+          videoPath: rootRegistry.toStored(ep2.path),
+          subtitleSource: Value<StoredSubtitleSource?>(
+            StoredSubtitleSource.file(
+              rootRegistry.toStored(p.join(aliasDir, 'ep01.srt')),
+            ),
+          ),
+        ),
+      );
+
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/ep01'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+        localFileHooks: LocalVideoFileDeleteHooks(
+          afterDelete: (LocalFileDeleteReport report) async {
+            if (report.removed.isEmpty) return;
+            await reconcileVideoDownloadJobsAfterLocalDelete(
+              database: db,
+              deletedPaths: report.removedSet,
+            );
+          },
+        ),
+      );
+
+      expect(ep1.existsSync(), isFalse);
+      expect(await db.getVideoDownloadJob('job-sub'), isNull);
+      expect(
+        ep1Sub.existsSync(),
+        isTrue,
+        reason: '下载任务整删对账也必须尊重幸存行经目录链接引用的字幕护栏',
+      );
+    });
+
+    test('BUG-6403：删条目触发下载任务整删对账时，同目录同主干幸存视频隐式共享的字幕也不被删（BUG-6075）', () async {
+      final File ep1Mkv = touch('ep01.mkv');
+      final File ep1Mp4 = touch('ep01.mp4');
+      final File ep1Sub = touch('ep01.srt');
+
+      await insertJob(
+        'job-shared-sub',
+        lifecycle: VideoDownloadJobLifecycle.completed,
+      );
+      await insertFile('job-shared-sub', ep1Mkv, index: 0);
+      final int ep1FileId = (await db.getVideoDownloadJobFiles(
+        'job-shared-sub',
+      )).single.id;
+      final int now = DateTime.now().millisecondsSinceEpoch;
+      await db.upsertVideoDownloadJobSubtitle(
+        VideoDownloadJobSubtitlesCompanion.insert(
+          subtitleId: 'sub-shared',
+          jobId: 'job-shared-sub',
+          jobFileId: Value<int?>(ep1FileId),
+          provider: 'jimaku',
+          finalPath: Value<StoredPath?>(
+            rootRegistry.toStoredNullable(ep1Sub.path),
+          ),
+          status: const Value<String>(VideoDownloadJobSubtitleStatus.placed),
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
+      await insertVideo('video/ep01-mkv', ep1Mkv.path);
+      // 幸存的 mp4 版本没有显式设置 subtitleSource，靠同目录同主干自动匹配 ep01.srt。
+      await insertVideo('video/ep01-mp4', ep1Mp4.path);
+
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/ep01-mkv'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+        localFileHooks: LocalVideoFileDeleteHooks(
+          afterDelete: (LocalFileDeleteReport report) async {
+            if (report.removed.isEmpty) return;
+            await reconcileVideoDownloadJobsAfterLocalDelete(
+              database: db,
+              deletedPaths: report.removedSet,
+            );
+          },
+        ),
+      );
+
+      expect(ep1Mkv.existsSync(), isFalse);
+      expect(ep1Mp4.existsSync(), isTrue);
+      expect(await db.getVideoDownloadJob('job-shared-sub'), isNull);
+      expect(
+        ep1Sub.existsSync(),
+        isTrue,
+        reason: '同目录幸存同主干视频共享的外挂字幕在下载任务对账中也不得被删',
+      );
+    });
+
+    test(
+      'BUG-6403：pruneEmptyVideoDownloadDirectories 遇到目录链接及其嵌套子目录时停手，不删子目录也不删链接本身',
+      () async {
+        final Directory externalDir = Directory(p.join(tmp.path, 'external'))
+          ..createSync();
+        final Directory nestedEmpty = Directory(
+          p.join(externalDir.path, 'Season 01'),
+        )..createSync();
+        final File keep = File(p.join(externalDir.path, 'keep.txt'))
+          ..writeAsStringSync('keep');
+        final Directory saveRoot = Directory(p.join(tmp.path, 'downloads'))
+          ..createSync();
+        final String linkDir = p.join(saveRoot.path, 'Show');
+        Link(linkDir).createSync(externalDir.path);
+
+        await pruneEmptyVideoDownloadDirectories(
+          paths: <String>[
+            p.join(linkDir, 'Season 01', 'removed.mkv'),
+            p.join(linkDir, 'removed.mkv'),
+          ],
+          root: saveRoot.path,
+        );
+
+        expect(
+          nestedEmpty.existsSync(),
+          isTrue,
+          reason: '不得穿过祖先目录链接删除外部目标里的空子目录',
+        );
+        expect(
+          await FileSystemEntity.type(linkDir, followLinks: false),
+          FileSystemEntityType.link,
+          reason: '非递归 Directory.delete() 不得拆掉目录符号链接',
+        );
+        expect(keep.existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'BUG-6403：deletePersistedVideoDownloadJob 遇到后端保存根下的目录链接时，不穿过链接删外部文件',
+      () async {
+        final Directory externalDir = Directory(p.join(tmp.path, 'ext_payload'))
+          ..createSync();
+        final File extFile = File(p.join(externalDir.path, 'extra.txt'))
+          ..writeAsStringSync('user-data');
+        final Directory saveRoot = Directory(p.join(tmp.path, 'save_root'))
+          ..createSync();
+        final String linkDir = p.join(saveRoot.path, 'Show');
+        Link(linkDir).createSync(externalDir.path);
+
+        final int now = DateTime.now().millisecondsSinceEpoch;
+        await db.upsertVideoDownloadJob(
+          VideoDownloadJobsCompanion.insert(
+            jobId: 'job-link-escape',
+            resourceProvider: 'nyaa:test',
+            selectedResourceId: 'r-link',
+            mediaKind: 'tv',
+            title: 'Show',
+            backendKind: 'embedded',
+            fingerprint: 'fp-link',
+            lifecycle: const Value<String>(VideoDownloadJobLifecycle.completed),
+            stage: const Value<String>(VideoDownloadJobStage.scrape),
+            observedSavePath: Value<StoredPath?>(
+              rootRegistry.toStoredNullable(saveRoot.path),
+            ),
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+        await db.upsertVideoDownloadJobFile(
+          VideoDownloadJobFilesCompanion.insert(
+            jobId: 'job-link-escape',
+            backendFileIndex: const Value<int?>(0),
+            originalRelativePath: 'Show/extra.txt',
+            currentRelativePath: 'Show/extra.txt',
+            kind: const Value<String>('other'),
+            status: const Value<String>(VideoDownloadJobFileStatus.imported),
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+
+        final VideoDownloadJobRow job = (await db.getVideoDownloadJob(
+          'job-link-escape',
+        ))!;
+        await deletePersistedVideoDownloadJob(
+          database: db,
+          job: job,
+          deleteFiles: true,
+          pathMappings: const <VideoDownloadPathMapping>[],
+          backendTorrent: kVideoDownloadNoPipelineTorrentFate,
+          protectLibraryReferences: true,
+        );
+
+        expect(
+          extFile.existsSync(),
+          isTrue,
+          reason: '后端相对路径不得穿过目录链接删除保存根之外的文件',
+        );
+        expect(
+          await FileSystemEntity.type(linkDir, followLinks: false),
+          FileSystemEntityType.link,
+        );
+      },
+    );
   });
 }

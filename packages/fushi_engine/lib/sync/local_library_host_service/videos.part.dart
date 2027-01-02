@@ -1096,81 +1096,220 @@ final class LocalVideoLibraryHost extends _LibraryHostModule
   /// 继续认。
   Directory? _uploadedCopyDirOf(VideoBookRow row) {
     final String videoPath = rootRegistry.localPathOrEmpty(row.videoPath);
+    final String hashed = _uploadedVideoDirName(row.bookUid);
     for (final String name in <String>[
-      _uploadedVideoDirName(row.bookUid),
+      hashed,
       _legacyUploadedVideoDirName(row.bookUid),
     ]) {
       final String dir = p.join(_uploadedVideoRoot.path, name);
       if (p.isWithin(dir, videoPath)) return Directory(dir);
     }
+    // 碰撞或原目录被替换成链接时分配的独立槽位目录 `<hashed>_slot_<n>`。
+    final String rootKey = platformPathKey(_uploadedVideoRoot.path);
+    final String videoKey = platformPathKey(videoPath);
+    if (p.isWithin(rootKey, videoKey)) {
+      final List<String> relParts = p.split(
+        p.relative(p.normalize(videoPath), from: _uploadedVideoRoot.path),
+      );
+      if (relParts.length >= 2 &&
+          RegExp(
+            '^${RegExp.escape(hashed)}_slot_[0-9]+\$',
+          ).hasMatch(relParts.first)) {
+        return Directory(p.join(_uploadedVideoRoot.path, relParts.first));
+      }
+    }
     return null;
   }
 
-  /// 库里除 [exceptUid] 外的行还指着的本机文件（[platformPathKey]）。
-  Future<Set<String>> _localPathsReferencedByOthers(String exceptUid) async {
+  /// 校验 [owned] 本身不是目录链接 / Junction，且解析后的真实目录严格落在
+  /// [_uploadedVideoRoot] 的真实目录之内（防符号链接目录导致删到受管目录外的用户原件，BUG-6403）。
+  Future<String?> _verifiedOwnedCopyDir(Directory owned) async {
+    if (await FileSystemEntity.type(owned.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return null;
+    }
+    final ResolvedPathIdentity rootId = await resolveRealPathIdentity(
+      _uploadedVideoRoot.path,
+    );
+    final ResolvedPathIdentity ownedId = await resolveRealPathIdentity(
+      owned.path,
+    );
+    if (rootId.kind != PathIdentityKind.resolved ||
+        ownedId.kind != PathIdentityKind.resolved ||
+        rootId.key == null ||
+        ownedId.key == null) {
+      return null;
+    }
+    return p.isWithin(rootId.key!, ownedId.key!) ? ownedId.key : null;
+  }
+
+  /// 校验单个待删路径本身不是符号链接，且真实位置落在已验证的 [realDir] 之内。
+  Future<bool> _isWithinVerifiedDir(
+    String path,
+    String realDir,
+    RealPathResolver resolver,
+  ) async {
+    if (await FileSystemEntity.type(path, followLinks: false) ==
+        FileSystemEntityType.link) {
+      return false;
+    }
+    final ResolvedPathIdentity id = await resolver.resolve(path);
+    return id.kind == PathIdentityKind.resolved &&
+        id.key != null &&
+        p.isWithin(realDir, id.key!);
+  }
+
+  /// 库里除 [exceptUid] 外的行的本机文件引用快照。
+  Future<VideoLibraryFileReferences> _otherVideoFileReferences(
+    String exceptUid,
+  ) async {
     final VideoLibraryFileReferences all = await VideoBookRepository(
       _db,
     ).readFileReferences();
     return VideoLibraryFileReferences(<VideoBookRow>[
       for (final VideoBookRow row in all.library)
         if (row.bookUid != exceptUid) row,
-    ], all.settings).protectedLocalPaths();
+    ], all.settings);
   }
 
-  /// [referenced]（[platformPathKey]）里有没有文件在 [dir] 之内。
-  bool _anyWithin(Directory dir, Set<String> referenced) {
-    final String key = platformPathKey(dir.path);
-    return referenced.any((String path) => p.isWithin(key, path));
-  }
-
-  /// 把视频放到 [path] 会不会与同目录里别的行的文件（[referenced]）撞名：同名就是覆盖它，
-  /// 只差扩展名则两部视频抢同一批 sidecar 字幕（按主干匹配，忽略大小写）。
-  bool _clashesWithOthers(String path, Set<String> referenced) {
+  /// 把视频放到 [path] 会不会与同目录（含目录链接指向的真实目录 [realDir]）里别的行的文件
+  /// 撞名：同名就是覆盖它，只差扩展名则两部视频抢同一批 sidecar 字幕（按主干匹配，忽略大小写）。
+  bool _clashesWithOthers(
+    String path,
+    LocalFileReferenceGuard guard, {
+    required String realDir,
+  }) {
     final String dir = platformPathKey(p.dirname(path));
     final String stem = p.basenameWithoutExtension(path).toLowerCase();
-    return referenced.any(
+    bool clashesIn(Set<String> keys, String dirKey) => keys.any(
       (String other) =>
-          p.equals(p.dirname(other), dir) &&
+          p.equals(p.dirname(other), dirKey) &&
           p.basenameWithoutExtension(other).toLowerCase() == stem,
     );
+    return clashesIn(guard.textKeys, dir) || clashesIn(guard.realKeys, realDir);
   }
 
   /// 删除 [row] 的 client 上传副本；不是上传副本的一个字节都不动。
   ///
   /// 目录归它独占时整个删掉（连字幕、备份一起）。旧目录名会撞名，目录里还有别的视频时
-  /// 只删它自己那份视频与字幕。
+  /// 只删它自己那份视频与字幕。所属目录若为链接或真实位置越出上传根，则不删任何内容。
   Future<void> _deleteUploadedVideoCopy(VideoBookRow row) async {
     final Directory? owned = _uploadedCopyDirOf(row);
     if (owned == null || !await owned.exists()) return;
     try {
-      final Set<String> referenced = await _localPathsReferencedByOthers(
-        row.bookUid,
-      );
+      final RealPathResolver resolver = RealPathResolver();
+      final String? realOwned = await _verifiedOwnedCopyDir(owned);
+      if (realOwned == null) return;
+      final LocalFileReferenceGuard guard =
+          await LocalFileReferenceGuard.fromVideoLibrary(
+            await _otherVideoFileReferences(row.bookUid),
+            resolver: resolver,
+          );
       await _db.flushCommitsToDisk();
-      if (!_anyWithin(owned, referenced)) {
+      if (!await guard.anyProtectedWithin(owned)) {
         await owned.delete(recursive: true);
         return;
       }
       final String videoPath = rootRegistry.localPathOrEmpty(row.videoPath);
-      // 两行撞到同一个文件（同名上传互相覆盖过）：文件还归另一行。
-      if (referenced.contains(platformPathKey(videoPath))) return;
+      if (!await _isWithinVerifiedDir(videoPath, realOwned, resolver)) return;
+      // 两行撞到同一个文件（同名上传互相覆盖过，含链接别名）：文件还归另一行。
+      if (await guard.isProtected(videoPath)) return;
+      final List<String> sidecars = await localVideoSidecarSubtitleCandidates(
+        <String>[videoPath],
+      );
+      final List<String> candidates = <String>[
+        videoPath,
+        for (final String sidecar in sidecars)
+          if (await _isWithinVerifiedDir(sidecar, realOwned, resolver)) sidecar,
+      ];
       await deleteLocalVideoFiles(
-        candidates: <String>[
-          videoPath,
-          ...await localVideoSidecarSubtitleCandidates(<String>[videoPath]),
-        ],
-        stillReferenced: referenced,
+        candidates: candidates,
+        stillReferenced: guard.textKeys,
+        referenceGuard: guard,
       );
     } catch (_) {
       // best-effort：目录被占用等失败不影响 DB 已删。
     }
   }
 
+  /// 为上传的 [id] / [fileName] 选出一个经过真实归属校验且不与其它行撞名的安全目录：
+  /// 1. 若 [previousDir] 校验通过且不撞名，继续沿用（保留同目录字幕）；
+  /// 2. 否则尝试默认哈希目录 [_uploadedVideoDirName]（须校验非链接、落在上传根内且不撞名）；
+  /// 3. 若默认哈希目录本身被替换成链接或仍与别的视频行撞名，则分配全新槽位目录
+  ///    `<hashed>_slot_<n>` 并校验真实归属，绝不回退到不安全目录覆盖用户原件（BUG-6403）。
+  Future<Directory> _pickSafeUploadDir({
+    required String id,
+    required String fileName,
+    required Directory? previousDir,
+    required String? realPrevOwned,
+    required LocalFileReferenceGuard guard,
+  }) async {
+    if (previousDir != null &&
+        realPrevOwned != null &&
+        !_clashesWithOthers(
+          p.join(previousDir.path, fileName),
+          guard,
+          realDir: realPrevOwned,
+        )) {
+      return previousDir;
+    }
+    final String hashed = _uploadedVideoDirName(id);
+    final Directory defaultDir = Directory(
+      p.join(_uploadedVideoRoot.path, hashed),
+    );
+    final FileSystemEntityType defaultType = await FileSystemEntity.type(
+      defaultDir.path,
+      followLinks: false,
+    );
+    if (defaultType == FileSystemEntityType.notFound) {
+      await defaultDir.create(recursive: true);
+      final String? realDefault = await _verifiedOwnedCopyDir(defaultDir);
+      if (realDefault != null &&
+          !_clashesWithOthers(
+            p.join(defaultDir.path, fileName),
+            guard,
+            realDir: realDefault,
+          )) {
+        return defaultDir;
+      }
+    } else if (defaultType == FileSystemEntityType.directory) {
+      final String? realDefault = await _verifiedOwnedCopyDir(defaultDir);
+      if (realDefault != null &&
+          !_clashesWithOthers(
+            p.join(defaultDir.path, fileName),
+            guard,
+            realDir: realDefault,
+          )) {
+        return defaultDir;
+      }
+    }
+    for (int slot = 2; slot < 10000; slot++) {
+      final Directory candidate = Directory(
+        p.join(_uploadedVideoRoot.path, '${hashed}_slot_$slot'),
+      );
+      if (await FileSystemEntity.type(candidate.path, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        continue;
+      }
+      await candidate.create(recursive: true);
+      final String? realSlot = await _verifiedOwnedCopyDir(candidate);
+      if (realSlot != null) return candidate;
+      throw FileSystemException(
+        'Upload destination escapes uploaded video root',
+        candidate.path,
+      );
+    }
+    throw FileSystemException(
+      'Unable to allocate safe upload directory',
+      _uploadedVideoRoot.path,
+    );
+  }
+
   /// 接收 client 上传的单文件视频并注册进 host 视频库（client→host live push）。
   ///
   /// 落盘目录按 [id] 确定（[_uploadedVideoDirName]），已有副本则沿用它的目录——字幕就在
-  /// 旁边，不能换地方；只有新文件会与同目录里别的视频撞名（[_clashesWithOthers]）才
-  /// 放去新目录。换了位置就收掉旧视频文件，故重复上传同一视频不留孤儿；
+  /// 旁边，不能换地方；只有新文件会与同目录里别的视频撞名（[_clashesWithOthers]）或
+  /// 原目录不可信时才放去安全的新目录。换了位置就收掉旧视频文件，故重复上传同一视频不留孤儿；
   /// `upsertVideoBook` 幂等按 bookUid 覆盖同一行。封面 best-effort 抽取，与建行解耦
   /// （绝不挡上传落库）。
   @override
@@ -1186,22 +1325,31 @@ final class LocalVideoLibraryHost extends _LibraryHostModule
       final Directory? previousDir = previous == null
           ? null
           : _uploadedCopyDirOf(previous);
-      final Set<String> referenced = previousDir == null
-          ? const <String>{}
-          : await _localPathsReferencedByOthers(id);
+      final RealPathResolver preResolver = RealPathResolver();
+      final String? realPrevOwned = previousDir == null
+          ? null
+          : await _verifiedOwnedCopyDir(previousDir);
+      final LocalFileReferenceGuard preGuard =
+          await LocalFileReferenceGuard.fromVideoLibrary(
+            await _otherVideoFileReferences(id),
+            resolver: preResolver,
+          );
       final String fileName = _uploadedVideoFileName(originalFileName, id);
-      final Directory destDir =
-          previousDir != null &&
-              !_clashesWithOthers(
-                p.join(previousDir.path, fileName),
-                referenced,
-              )
-          ? previousDir
-          : Directory(
-              p.join(_uploadedVideoRoot.path, _uploadedVideoDirName(id)),
-            );
-      await destDir.create(recursive: true);
+      final Directory destDir = await _pickSafeUploadDir(
+        id: id,
+        fileName: fileName,
+        previousDir: previousDir,
+        realPrevOwned: realPrevOwned,
+        guard: preGuard,
+      );
       final File dest = File(p.join(destDir.path, fileName));
+      if (await FileSystemEntity.type(dest.path, followLinks: false) ==
+          FileSystemEntityType.link) {
+        throw FileSystemException(
+          'Refusing to overwrite symlinked upload target',
+          dest.path,
+        );
+      }
       await _moveFileInto(videoFile, dest);
       // client 的视频 id 就是身份：同 id 重传覆盖同一行（入库单一入口的本地落点语义）。
       (await VideoLibraryIntake(_db).admitLocalFiles(<LocalVideoFileAdmission>[
@@ -1220,15 +1368,30 @@ final class LocalVideoLibraryHost extends _LibraryHostModule
           ),
         ),
       ])).single.admittedOrThrow;
-      if (previous == null || previousDir == null) return;
+      if (previous == null || previousDir == null || realPrevOwned == null) {
+        return;
+      }
       // 换了位置：只收旧视频文件。旧字幕可能还是这一行的当前字幕（主机上补的、远端播放时
-      // 设的默认字幕，client 手里没有），留着。
+      // 设的默认字幕，client 手里没有），留着。入库后重读全库引用（此时本行已指向 dest，
+      // 自动护住新落点与所有幸存行及原盘）。
       final String oldPath = rootRegistry.localPathOrEmpty(previous.videoPath);
       if (platformPathKey(oldPath) != platformPathKey(dest.path)) {
+        final LocalFileReferenceGuard postGuard =
+            await LocalFileReferenceGuard.fromVideoLibrary(
+              await VideoBookRepository(_db).readFileReferences(),
+            );
+        if (!await _isWithinVerifiedDir(
+          oldPath,
+          realPrevOwned,
+          postGuard.resolver,
+        )) {
+          return;
+        }
         await _db.flushCommitsToDisk();
         await deleteLocalVideoFiles(
           candidates: <String>[oldPath],
-          stillReferenced: referenced,
+          stillReferenced: postGuard.textKeys,
+          referenceGuard: postGuard,
         );
       }
     });

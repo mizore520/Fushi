@@ -152,6 +152,86 @@ void main() {
     expect(again.identityOf(other), first.identityOf(other));
   });
 
+  test('再核一次：首次与真身同名的链接改指候选、或先前断开的异名链接恢复指向候选，均重新问盘', () async {
+    final String candidate = touch(p.join(temp.path, 'a', 'Movie.mkv'));
+    final String initialTarget = touch(p.join(temp.path, 'c', 'Other.mkv'));
+    final String sameLeafLink = p.join(temp.path, 'd', 'Other.mkv');
+    final String brokenLink = p.join(temp.path, 'e', 'Broken.mkv');
+    Directory(p.dirname(sameLeafLink)).createSync();
+    Directory(p.dirname(brokenLink)).createSync();
+    Link(sameLeafLink).createSync(initialTarget);
+    Link(brokenLink).createSync(p.join(temp.path, 'missing', 'nope.mkv'));
+
+    final RealPathResolver first = RealPathResolver(resolveOne: counting);
+    await first.resolveAll(<String>[
+      candidate,
+      initialTarget,
+      sameLeafLink,
+      brokenLink,
+    ]);
+    asked.clear();
+
+    // 两次之间两个末级符号链接均改指向候选。
+    Link(sameLeafLink).updateSync(candidate);
+    Link(brokenLink).updateSync(candidate);
+
+    final RealPathResolver again = first.recheck(<String>[candidate]);
+    await again.resolveAll(<String>[
+      candidate,
+      initialTarget,
+      sameLeafLink,
+      brokenLink,
+    ]);
+    expect(asked.toSet(), <String>{candidate, sameLeafLink, brokenLink});
+    expect(
+      again.identityOf(sameLeafLink)?.key,
+      again.identityOf(candidate)?.key,
+    );
+    expect(again.identityOf(brokenLink)?.key, again.identityOf(candidate)?.key);
+    expect(again.identityOf(initialTarget), first.identityOf(initialTarget));
+  });
+
+  test('再核一次：首次是普通异名文件，挂钩期间被替换成指向候选的符号链接时重新问盘', () async {
+    final String candidate = touch(p.join(temp.path, 'a', 'Movie.mkv'));
+    final String swapped = touch(p.join(temp.path, 'c', 'Other.mkv'));
+
+    final RealPathResolver first = RealPathResolver(resolveOne: counting);
+    await first.resolveAll(<String>[candidate, swapped]);
+    asked.clear();
+
+    // 两次之间把普通文件删掉并替换成指向候选的异名符号链接。
+    File(swapped).deleteSync();
+    Link(swapped).createSync(candidate);
+
+    final RealPathResolver again = first.recheck(<String>[candidate]);
+    await again.resolveAll(<String>[candidate, swapped]);
+    expect(asked.toSet(), <String>{candidate, swapped});
+    expect(again.identityOf(swapped)?.key, again.identityOf(candidate)?.key);
+  });
+
+  test('再核一次：盘符根（无目录名）不沿用旧缓存，每次重新问盘', () async {
+    final String driveRoot = '${_freeDriveLetter()}:\\';
+    final String candidate = touch(p.join(temp.path, 'a', 'BD'));
+    final RealPathResolver first = RealPathResolver(
+      resolveOne: (String path) async {
+        asked.add(path);
+        if (platformPathKey(path) == platformPathKey(driveRoot)) {
+          return (kind: PathIdentityKind.unresolvable, key: null);
+        }
+        return resolveRealPathIdentity(path);
+      },
+    );
+    await first.resolveAll(<String>[candidate, driveRoot]);
+    asked.clear();
+
+    final RealPathResolver again = first.recheck(<String>[candidate]);
+    await again.resolveAll(<String>[candidate, driveRoot]);
+    expect(asked.map(platformPathKey).toSet(), <String>{
+      platformPathKey(candidate),
+      platformPathKey(driveRoot),
+    });
+  }, testOn: 'windows');
+
   test('空串与相对路径不问盘', () async {
     final RealPathResolver resolver = RealPathResolver(resolveOne: counting);
     await resolver.resolveAll(<String>['', 'a/b.mkv']);

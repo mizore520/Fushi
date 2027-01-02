@@ -18,6 +18,8 @@ import 'package:fushi_engine/media/media_extensions.dart' show kVideoExtensions;
 import 'package:fushi_engine/media/music/metadata/music_video_match.dart'
     show MusicVideoKind, parseAnimeEpisodeMusicVideoRef;
 import 'package:fushi_engine/media/video/disc/disc_streams.dart';
+import 'package:fushi_engine/media/video/dvd/dvd_title_path.dart'
+    show isDiscImagePath;
 import 'package:fushi_engine/storage/real_path_resolver.dart';
 
 /// 见库文档。值都是曲目 uid 集合。
@@ -42,6 +44,11 @@ class MusicLibraryVideoUses {
   final Map<String, Set<String>> _unresolvedDiscTitles =
       <String, Set<String>>{};
   final Map<String, Set<String>> _unresolvedDiscStreams =
+      <String, Set<String>>{};
+
+  /// 文件夹形态的断开码流（无论盘根有无目录名）：正常按 [_unresolvedFiles] 精确比对
+  /// 候选盘实际码流名，只在候选盘列不出码流时按整盘名字键兜底（BUG-6403）。
+  final Map<String, Set<String>> _unresolvedUnlistedDiscStreams =
       <String, Set<String>>{};
 
   static Future<MusicLibraryVideoUses> load(
@@ -145,7 +152,9 @@ class MusicLibraryVideoUses {
       );
       if (real.key case final String realKey) _add(known, realKey, trackUid);
       if (real.kind == PathIdentityKind.unresolvable) {
-        _add(unresolved, discUnitNameKey(disc), trackUid);
+        for (final String key in unresolvedDiscUnitNameKeys(disc)) {
+          _add(unresolved, key, trackUid);
+        }
       }
     }
 
@@ -159,10 +168,34 @@ class MusicLibraryVideoUses {
       _add(_files, realKey, trackUid);
     }
     if (realFile.kind == PathIdentityKind.unresolvable) {
-      _add(_unresolvedFiles, mediaFileNameKey(path), trackUid);
+      for (final String key in unresolvedMediaFileNameKeys(path)) {
+        _add(_unresolvedFiles, key, trackUid);
+      }
     }
-    if (discUnitForStreamFilePath(path) case final DiscUnit disc) {
-      await addDisc(disc, _discStreams, _unresolvedDiscStreams);
+    final List<DiscUnit> streamDiscs = <DiscUnit>[
+      if (discUnitForStreamFilePath(path) case final DiscUnit rawDisc) rawDisc,
+      if (realFile.key case final String realKey)
+        if (discUnitForStreamFilePath(realKey) case final DiscUnit realDisc)
+          realDisc,
+    ];
+    for (final DiscUnit disc in streamDiscs) {
+      if (!isDiscImagePath(disc.rootPath)) {
+        _add(_discStreams, discUnitKey(disc), trackUid);
+        final ResolvedPathIdentity real = await resolveDiscUnitRealKey(
+          disc,
+          resolver,
+        );
+        if (real.key case final String realKey) {
+          _add(_discStreams, realKey, trackUid);
+        }
+        if (real.kind == PathIdentityKind.unresolvable) {
+          for (final String key in unresolvedDiscUnitNameKeys(disc)) {
+            _add(_unresolvedUnlistedDiscStreams, key, trackUid);
+          }
+        }
+      } else {
+        await addDisc(disc, _discStreams, _unresolvedDiscStreams);
+      }
     }
   }
 
@@ -176,6 +209,10 @@ class MusicLibraryVideoUses {
         for (final String key in keys.titleDiscs) ...?_discStreams[key],
         for (final String key in keys.titleDiscNames)
           ...?_unresolvedDiscStreams[key],
+        for (final String key in keys.titleDiscStreamNames)
+          ...?_unresolvedFiles[key],
+        for (final String key in keys.unlistedTitleDiscNames)
+          ...?_unresolvedUnlistedDiscStreams[key],
         for (final String key in keys.discs) ...?_discTitles[key],
         for (final String key in keys.discNames) ...?_unresolvedDiscTitles[key],
       };
@@ -187,6 +224,8 @@ typedef VideoOriginalKeys = ({
   Set<String> fileNames,
   Set<String> titleDiscs,
   Set<String> titleDiscNames,
+  Set<String> titleDiscStreamNames,
+  Set<String> unlistedTitleDiscNames,
   Set<String> discs,
   Set<String> discNames,
 });

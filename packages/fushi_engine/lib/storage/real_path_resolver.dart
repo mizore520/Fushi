@@ -29,6 +29,17 @@ class RealPathResolver {
   /// 键是 [platformPathKey]。
   final Map<String, ResolvedPathIdentity> _identities =
       <String, ResolvedPathIdentity>{};
+
+  /// 确证是「已存在、非符号链接、非盘符/共享根且真身末级名未改名」的键；只有这些条目在
+  /// [recheck] 中且与候选异名时才可进入 [_recheckIdentities] 备选沿用。末级符号链接
+  /// （即便首次解析时与真身同名）、`unresolvable`、`missing` 均不入此集合，复核时总是重问盘（BUG-6403）。
+  final Set<String> _stablePlain = <String>{};
+
+  /// 上一轮确证为普通实体的候选复用缓存（[recheck] 交接而来）：复用前仍须先确认末级此刻
+  /// 尚未被替换成符号链接（单条看 `FileSystemEntity.type(..., followLinks: false)`，批量按
+  /// 目录列举一次，不重跑 `_resolveOne`），若已变链或消失则丢弃缓存重新解析（BUG-6403）。
+  final Map<String, ResolvedPathIdentity> _recheckIdentities =
+      <String, ResolvedPathIdentity>{};
   final Map<String, Future<bool>> _rootGone = <String, Future<bool>>{};
   final Set<String> _goneRoots = <String>{};
 
@@ -41,7 +52,17 @@ class RealPathResolver {
   Future<ResolvedPathIdentity> resolve(String path) async {
     if (!_resolvable(path)) return _unresolvable;
     final String key = platformPathKey(path);
-    return _identities[key] ??= await _ask(path);
+    final ResolvedPathIdentity? cached = _identities[key];
+    if (cached != null) return cached;
+    final ResolvedPathIdentity? carried = _recheckIdentities.remove(key);
+    if (carried != null && await _stillPlainEntry(path)) {
+      _identities[key] = carried;
+      _stablePlain.add(key);
+      return carried;
+    }
+    final ResolvedPathIdentity identity = await _ask(path);
+    await _record(key, path, identity);
+    return identity;
   }
 
   /// [path] 已解析出的结果；没解析过返回 null。
@@ -49,13 +70,53 @@ class RealPathResolver {
       _resolvable(path) ? _identities[platformPathKey(path)] : _unresolvable;
 
   Future<void> resolveAll(Iterable<String> paths) async {
+    final Map<String, Map<String, String>> carriedByDirectory =
+        <String, Map<String, String>>{};
     final Map<String, Map<String, String>> byDirectory =
         <String, Map<String, String>>{};
     for (final String path in paths) {
       if (!_resolvable(path)) continue;
       final String key = platformPathKey(path);
       if (_identities.containsKey(key)) continue;
-      (byDirectory[p.dirname(key)] ??= <String, String>{})[key] = path;
+      if (_recheckIdentities.containsKey(key)) {
+        (carriedByDirectory[p.dirname(key)] ??= <String, String>{})[key] = path;
+      } else {
+        (byDirectory[p.dirname(key)] ??= <String, String>{})[key] = path;
+      }
+    }
+    if (carriedByDirectory.isNotEmpty) {
+      final Iterator<Map<String, String>> carriedGroups =
+          carriedByDirectory.values.iterator;
+      Future<void> verifyWorker() async {
+        while (carriedGroups.moveNext()) {
+          final Map<String, String> siblings = carriedGroups.current;
+          final String directory = p.dirname(
+            p.normalize(p.absolute(siblings.values.first.trim())),
+          );
+          final Set<String> plain = await _plainEntries(directory);
+          for (final MapEntry<String, String> e in siblings.entries) {
+            final ResolvedPathIdentity? cached = _recheckIdentities.remove(
+              e.key,
+            );
+            if (cached != null && plain.contains(p.basename(e.key))) {
+              _identities[e.key] = cached;
+              _stablePlain.add(e.key);
+            } else {
+              (byDirectory[p.dirname(e.key)] ??= <String, String>{})[e.key] =
+                  e.value;
+            }
+          }
+        }
+      }
+
+      await Future.wait(<Future<void>>[
+        for (
+          int i = 0;
+          i < math.min(concurrency, carriedByDirectory.length);
+          i++
+        )
+          verifyWorker(),
+      ]);
     }
     final Iterator<Map<String, String>> groups = byDirectory.values.iterator;
     Future<void> worker() async {
@@ -70,8 +131,9 @@ class RealPathResolver {
     ]);
   }
 
-  /// 再核一次用的新实例：只沿用不可能变成 [candidates] 的结果——末级名与候选都不同、自己
-  /// 也不是改了名的链接。与候选有关的、之前没见过的，都重新问盘。
+  /// 再核一次用的新实例：只对确证稳定且不可能变成 [candidates] 的普通实体备选复用（复核
+  /// 实际命中前按目录确认其末级仍非符号链接，若已变链或消失则重新解析）。符号链接（含同名
+  /// 链接）、解析失败、先前缺失的条目、盘符 / 共享根以及新路径，复核时一律重新问盘。
   RealPathResolver recheck(Iterable<String> candidates) {
     final Set<String> names = <String>{
       for (final String path in candidates) ...<String>{
@@ -85,13 +147,25 @@ class RealPathResolver {
     );
     for (final MapEntry<String, ResolvedPathIdentity> e
         in _identities.entries) {
+      if (!_stablePlain.contains(e.key)) continue;
       final String leaf = pathLeafName(e.key);
-      final String? real = e.value.key;
-      if (names.contains(leaf)) continue;
-      if (real != null && pathLeafName(real) != leaf) continue;
-      next._identities[e.key] = e.value;
+      if (leaf.isEmpty || names.contains(leaf)) continue;
+      next._recheckIdentities[e.key] = e.value;
     }
     return next;
+  }
+
+  static Future<bool> _stillPlainEntry(String path) async {
+    try {
+      final FileSystemEntityType type = await FileSystemEntity.type(
+        path.trim(),
+        followLinks: false,
+      );
+      return type != FileSystemEntityType.link &&
+          type != FileSystemEntityType.notFound;
+    } on FileSystemException {
+      return false;
+    }
   }
 
   static bool _resolvable(String path) {
@@ -112,10 +186,15 @@ class RealPathResolver {
         for (final MapEntry<String, String> e in siblings.entries) {
           final String name = p.basename(e.key);
           if (plain.contains(name)) {
+            final String realKey = platformPathKey(p.join(realDirectory, name));
             _identities[e.key] = (
               kind: PathIdentityKind.resolved,
-              key: platformPathKey(p.join(realDirectory, name)),
+              key: realKey,
             );
+            final String leaf = pathLeafName(e.key);
+            if (leaf.isNotEmpty && pathLeafName(realKey) == leaf) {
+              _stablePlain.add(e.key);
+            }
           } else {
             rest[e.key] = e.value;
           }
@@ -132,7 +211,33 @@ class RealPathResolver {
       }
     }
     for (final MapEntry<String, String> e in rest.entries) {
-      _identities[e.key] = await _ask(e.value);
+      final ResolvedPathIdentity identity = await _ask(e.value);
+      await _record(e.key, e.value, identity);
+    }
+  }
+
+  Future<void> _record(
+    String key,
+    String path,
+    ResolvedPathIdentity identity,
+  ) async {
+    _identities[key] = identity;
+    if (identity.kind != PathIdentityKind.resolved || identity.key == null) {
+      return;
+    }
+    final String leaf = pathLeafName(key);
+    if (leaf.isEmpty || pathLeafName(identity.key!) != leaf) return;
+    try {
+      final FileSystemEntityType type = await FileSystemEntity.type(
+        path.trim(),
+        followLinks: false,
+      );
+      if (type != FileSystemEntityType.link &&
+          type != FileSystemEntityType.notFound) {
+        _stablePlain.add(key);
+      }
+    } on FileSystemException {
+      // 判不清是不是链接时按不稳定处理，复核会重问盘。
     }
   }
 

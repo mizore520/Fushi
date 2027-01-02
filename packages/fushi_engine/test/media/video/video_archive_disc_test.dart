@@ -21,6 +21,9 @@ import 'package:fushi_engine/media/music/metadata/music_video_match.dart';
 import 'package:fushi_engine/media/video/bluray/bluray_disc_extras.dart';
 import 'package:fushi_engine/media/video/bluray/bluray_library_title.dart';
 import 'package:fushi_engine/media/video/disc/disc_library_import.dart';
+import 'package:fushi_engine/media/video/disc/disc_streams.dart';
+import 'package:fushi_engine/media/video/dvd/dvd_title_path.dart'
+    show dvdTitlePath;
 import 'package:fushi_engine/media/video/external_video.dart'
     show normalizeVideoPath;
 import 'package:fushi_engine/media/video/video_archive.dart';
@@ -787,4 +790,336 @@ void main() {
       expect(File(movie).existsSync(), isTrue);
     });
   });
+
+  group('BUG-6403：盘直接映射成盘符根（无目录名）且断开', () {
+    test('盘符根名字键规则：同类型无名盘与无名码流保守命中，异类型或不同码流名不挡', () {
+      final DiscUnit namedBd = (rootPath: r'D:\Show\BD', isDvd: false);
+      final DiscUnit namedDvd = (rootPath: r'D:\Show\DVD', isDvd: true);
+      final DiscUnit rootBd = (rootPath: r'Z:\', isDvd: false);
+      final DiscUnit rootDvd = (rootPath: r'Z:\', isDvd: true);
+      final DiscUnit uncRootBd = (rootPath: r'\\nas\share', isDvd: false);
+      final DiscUnit otherBd = (rootPath: r'Z:\Show\Disc2', isDvd: false);
+
+      expect(
+        candidateDiscUnitNameKeys(
+          namedBd,
+        ).any(unresolvedDiscUnitNameKeys(rootBd).contains),
+        isTrue,
+        reason: '断开的 Z:\\BDMV 没有目录名，可能正映射着 D:\\Show\\BD',
+      );
+      expect(
+        candidateDiscUnitNameKeys(
+          namedBd,
+        ).any(unresolvedDiscUnitNameKeys(uncRootBd).contains),
+        isTrue,
+        reason: '断开的 UNC 共享根 \\\\nas\\share\\BDMV 同样无目录名，保守命中 BD',
+      );
+      expect(
+        candidateDiscUnitNameKeys(
+          namedBd,
+        ).any(unresolvedDiscUnitNameKeys(rootDvd).contains),
+        isFalse,
+        reason: 'DVD 不挡 BD',
+      );
+      expect(
+        candidateDiscUnitNameKeys(
+          namedDvd,
+        ).any(unresolvedDiscUnitNameKeys(rootDvd).contains),
+        isTrue,
+      );
+      expect(
+        candidateDiscUnitNameKeys(
+          namedBd,
+        ).any(unresolvedDiscUnitNameKeys(otherBd).contains),
+        isFalse,
+        reason: '有目录名且对不上的断开盘不挡',
+      );
+      expect(
+        candidateDiscUnitNameKeys(
+          rootBd,
+        ).any(unresolvedDiscUnitNameKeys(otherBd).contains),
+        isTrue,
+        reason: '候选自身也在盘符根下（连真身都无目录名）时保守命中同类型断开盘',
+      );
+
+      final String bdStream = r'D:\Show\BD\BDMV\STREAM\00011.m2ts';
+      final String rootStreamSame = r'Z:\BDMV\STREAM\00011.m2ts';
+      final String rootStreamOther = r'Z:\BDMV\STREAM\00099.m2ts';
+      final String otherNamedStream = r'Z:\Disc3\BDMV\STREAM\00011.m2ts';
+      expect(
+        candidateMediaFileNameKeys(
+          bdStream,
+        ).any(unresolvedMediaFileNameKeys(rootStreamSame).contains),
+        isTrue,
+      );
+      expect(
+        candidateMediaFileNameKeys(
+          bdStream,
+        ).any(unresolvedMediaFileNameKeys(rootStreamOther).contains),
+        isFalse,
+      );
+      expect(
+        candidateMediaFileNameKeys(
+          bdStream,
+        ).any(unresolvedMediaFileNameKeys(otherNamedStream).contains),
+        isFalse,
+      );
+      // 反向（M7）：候选自身也在盘符根（无目录名）时，断开的有名盘异名码流不挡，同名才挡。
+      final String otherNamedDiffStream = r'Z:\Other\BDMV\STREAM\99999.m2ts';
+      expect(
+        candidateMediaFileNameKeys(
+          rootStreamSame,
+        ).any(unresolvedMediaFileNameKeys(otherNamedDiffStream).contains),
+        isFalse,
+      );
+      expect(
+        candidateMediaFileNameKeys(
+          rootStreamSame,
+        ).any(unresolvedMediaFileNameKeys(otherNamedStream).contains),
+        isTrue,
+      );
+    }, testOn: 'windows');
+
+    test(
+      'Windows：断开的 X:\\BDMV 挡住 BD 归档且不拉进计划；断开的 X:\\VIDEO_TS 不挡 BD',
+      () async {
+        final List<String> uids = await allUids();
+        final String driveRoot = '${_freeDriveLetter()}:\\';
+        await db.upsertVideoBook(
+          VideoBooksCompanion.insert(
+            bookUid: 'video/x-root-bd',
+            title: 'Root BD',
+            videoPath: rootRegistry.toStored(
+              p.join(driveRoot, 'BDMV', 'PLAYLIST', '00001.mpls'),
+            ),
+          ),
+        );
+        final Set<String> before = filesUnder(release);
+
+        final VideoArchivePlan plan = await planVideoArchive(
+          database: db,
+          bookUids: uids,
+        );
+        expect(plan.sameDisc, isEmpty);
+        expect(plan.musicInUse, isEmpty, reason: '视频条目占用不能误报成音乐库在用');
+        final VideoArchiveResult blocked = await archiveVideoBooks(
+          database: db,
+          bookUids: uids,
+        );
+        expect(blocked.archived, isEmpty);
+        expect(blocked.inUse[uids.first]!.otherEntries, <String>[
+          'video/x-root-bd',
+        ]);
+        expect(filesUnder(release), before);
+
+        // 换成断开的 DVD 盘符根：异类型不挡 BD 归档。
+        await db.deleteVideoBook('video/x-root-bd');
+        await db.upsertVideoBook(
+          VideoBooksCompanion.insert(
+            bookUid: 'video/x-root-dvd',
+            title: 'Root DVD',
+            videoPath: rootRegistry.toStored(dvdTitlePath(driveRoot, 1)),
+          ),
+        );
+        final VideoArchiveResult allowed = await archiveVideoBooks(
+          database: db,
+          bookUids: uids,
+        );
+        expect(allowed.archived.toSet(), uids.toSet());
+        expect(File(stream('00011')).existsSync(), isFalse);
+      },
+      testOn: 'windows',
+    );
+
+    test(
+      'Windows：音乐库 MV 指向断开的 X:\\BDMV\\STREAM\\00011.m2ts 也挡住 BD 归档',
+      () async {
+        final String driveRoot = '${_freeDriveLetter()}:\\';
+        await addTrack('t-root-stream');
+        await bindMv(
+          't-root-stream',
+          MusicVideoKind.local,
+          p.join(driveRoot, 'BDMV', 'STREAM', '00011.m2ts'),
+        );
+        final List<String> uids = await allUids();
+        final VideoArchiveResult result = await archiveVideoBooks(
+          database: db,
+          bookUids: uids,
+        );
+        expect(result.archived, isEmpty);
+        expect(result.inUse[uids.first]!.musicTracks, 1);
+        expect(File(stream('00011')).existsSync(), isTrue);
+      },
+      testOn: 'windows',
+    );
+
+    test(
+      'Windows：断开的无名盘符根异名码流（X:\\BDMV\\STREAM\\99999.m2ts）不误拦不含该码流的 BD 归档；同名 00011.m2ts 才挡',
+      () async {
+        final List<String> uids = await allUids();
+        final String driveRoot = '${_freeDriveLetter()}:\\';
+        await db.upsertVideoBook(
+          VideoBooksCompanion.insert(
+            bookUid: 'video/x-root-stream-other',
+            title: 'Other Root Stream',
+            videoPath: rootRegistry.toStored(
+              p.join(driveRoot, 'BDMV', 'STREAM', '99999.m2ts'),
+            ),
+          ),
+        );
+        await addTrack('t-root-stream-other');
+        await bindMv(
+          't-root-stream-other',
+          MusicVideoKind.local,
+          p.join(driveRoot, 'BDMV', 'STREAM', '99999.m2ts'),
+        );
+
+        // 先测含同名码流 00011.m2ts 的旧视频行：必须挡住且不误报音乐库占用。
+        await db.upsertVideoBook(
+          VideoBooksCompanion.insert(
+            bookUid: 'video/x-root-stream-same',
+            title: 'Same Root Stream',
+            videoPath: rootRegistry.toStored(
+              p.join(driveRoot, 'BDMV', 'STREAM', '00011.m2ts'),
+            ),
+          ),
+        );
+        final VideoArchivePlan blockedPlan = await planVideoArchive(
+          database: db,
+          bookUids: uids,
+        );
+        expect(blockedPlan.musicInUse, isEmpty);
+        final VideoArchiveResult blocked = await archiveVideoBooks(
+          database: db,
+          bookUids: uids,
+        );
+        expect(blocked.archived, isEmpty);
+        expect(blocked.inUse[uids.first]!.otherEntries, <String>[
+          'video/x-root-stream-same',
+        ]);
+        expect(blocked.inUse[uids.first]!.musicTracks, 0);
+
+        // 删掉同名那条，只留异名 99999.m2ts（视频行 + 音乐 MV）：不应误拦。
+        await db.deleteVideoBook('video/x-root-stream-same');
+        final VideoArchiveResult allowed = await archiveVideoBooks(
+          database: db,
+          bookUids: uids,
+        );
+        expect(allowed.archived.toSet(), uids.toSet());
+        expect(File(stream('00011')).existsSync(), isFalse);
+      },
+      testOn: 'windows',
+    );
+
+    test(
+      'BUG-6403：音乐 MV 经直接指向 BDMV/STREAM 的目录链接引用码流（路径无 BDMV/STREAM 结构）也挡住归档',
+      () async {
+        final List<String> uids = await allUids();
+        final String streamAlias = p.join(temp.path, 'stream_alias');
+        Link(streamAlias).createSync(p.join(disc, 'BDMV', 'STREAM'));
+        await addTrack('t-stream-alias');
+        await bindMv(
+          't-stream-alias',
+          MusicVideoKind.local,
+          p.join(streamAlias, '00011.m2ts'),
+        );
+
+        final VideoArchiveResult result = await archiveVideoBooks(
+          database: db,
+          bookUids: uids,
+        );
+        expect(result.archived, isEmpty);
+        expect(result.inUse[uids.first]!.musicTracks, 1);
+        expect(File(stream('00011')).existsSync(), isTrue);
+      },
+    );
+
+    test(
+      'Windows：直接映射 STREAM 目录的别名断开（X:\\00011.m2ts）仍挡住 BD 归档；异名 X:\\99999.m2ts 不挡',
+      () async {
+        final List<String> uids = await allUids();
+        final String driveRoot = '${_freeDriveLetter()}:\\';
+        await addTrack('t-direct-stream-other');
+        await bindMv(
+          't-direct-stream-other',
+          MusicVideoKind.local,
+          p.join(driveRoot, '99999.m2ts'),
+        );
+        await addTrack('t-direct-stream-same');
+        await bindMv(
+          't-direct-stream-same',
+          MusicVideoKind.local,
+          p.join(driveRoot, '00011.m2ts'),
+        );
+
+        final VideoArchiveResult blocked = await archiveVideoBooks(
+          database: db,
+          bookUids: uids,
+        );
+        expect(blocked.archived, isEmpty);
+        expect(blocked.inUse[uids.first]!.musicTracks, 1);
+        expect(File(stream('00011')).existsSync(), isTrue);
+
+        // 移除同名的 00011.m2ts，仅留异名 99999.m2ts：不应误拦。
+        await (db.update(db.musicTracks)..where(
+              ($MusicTracksTable t) =>
+                  t.trackUid.equals('t-direct-stream-same'),
+            ))
+            .write(const MusicTracksCompanion(hiddenAt: Value<int?>(1)));
+        final VideoArchiveResult allowed = await archiveVideoBooks(
+          database: db,
+          bookUids: uids,
+        );
+        expect(allowed.archived.toSet(), uids.toSet());
+        expect(File(stream('00011')).existsSync(), isFalse);
+      },
+      testOn: 'windows',
+    );
+
+    test('BUG-6403：挂钩期间原盘目录链接改指另一张盘时，复核拒绝删除新目标的码流', () async {
+      final String otherDisc = p.join(temp.path, 'lib', 'OtherMovie', 'BD');
+      writeFixturePlaylist(otherDisc, '00001', <(String, int)>[
+        ('00011', 6000),
+      ]);
+      writeFixturePlaylist(otherDisc, '00002', <(String, int)>[('00012', 300)]);
+      touch(p.join(otherDisc, 'BDMV', 'STREAM', 'SSIF', '00011.ssif'));
+
+      final String linkDisc = p.join(temp.path, 'lib', 'LinkDisc');
+      Link(linkDisc).createSync(disc);
+      await DiscLibraryImporter(db).importBlurayDiscs(
+        <String>[linkDisc],
+        sourceId: null,
+        restoreDissolvedGroups: false,
+      );
+      // 删掉指向原始 disc 的行，只留经 linkDisc 入库的两条。
+      final List<String> origUids = <String>[
+        (await rowAt(member('00001'))).bookUid,
+        (await rowAt(member('00002'))).bookUid,
+      ];
+      await VideoBookRepository(db).deleteVideoBooks(origUids);
+      final List<String> linkUids = await allUids();
+      expect(linkUids, hasLength(2));
+
+      final VideoArchiveResult result = await archiveVideoBooks(
+        database: db,
+        bookUids: linkUids,
+        localFileHooks: LocalVideoFileDeleteHooks(
+          beforeDelete: (_) async {
+            Link(linkDisc).updateSync(otherDisc);
+          },
+        ),
+      );
+      expect(result.archived, isEmpty);
+      expect(File(stream('00011')).existsSync(), isTrue);
+      expect(
+        File(p.join(otherDisc, 'BDMV', 'STREAM', '00011.m2ts')).existsSync(),
+        isTrue,
+        reason: '链接改指到 otherDisc 后，复核发现真实位置已变，绝不删 otherDisc 码流',
+      );
+    });
+  });
 }
+
+String _freeDriveLetter() => 'ZYXWVUTSRQPONMLKJIHG'
+    .split('')
+    .firstWhere((String letter) => !Directory('$letter:\\').existsSync());
