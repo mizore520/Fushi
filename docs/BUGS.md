@@ -46,10 +46,11 @@
 
 <!-- BUGS-INDEX:BEGIN（自动生成，勿手改；只由 develop 上的 bug-number-settle.yml 重建，PR 不改这里）-->
 
-> 共 6104 条。点号进各自文件。
+> 共 6105 条。点号进各自文件。
 
 | BUG | 修复 | 测试 | 标题 |
 |---|:--:|:--:|---|
+| [BUG-7137](bugs/BUG-7137-sched-overcap-batch-avoids-units.md) | ✅ | ✅ | 一批测试合起来超内存上限，其中只能在那台机器跑的测试全被判「没跑」 |
 | [BUG-7136](bugs/BUG-7136-sched-admission-ignores-processors.md) | ✅ | ✅ | 准入只看槽位和内存，不看处理器，多进程脚本同时放行拖慢全机 |
 | [BUG-7135](bugs/BUG-7135-sched-slot-held-while-waiting-worktree-lock.md) | ✅ | ✅ | 拿到本机槽才去等工作树锁，三分钟的测试占槽一小时 |
 | [BUG-7134](bugs/BUG-7134-slow-test-files-hold-up-batch.md) | ✅ | ✅ | slow-test-files-hold-up-batch |
