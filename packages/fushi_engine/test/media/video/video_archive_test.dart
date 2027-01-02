@@ -358,6 +358,30 @@ void main() {
     expect(await db.videoBooksArchivedAt(<String>[a, b]), <String, int>{b: 20});
   });
 
+  test('BUG-6403 挂钩期间目录链接改指向，原目录和新目录的文件都保留', () async {
+    final Directory first = temp.createTempSync('first-');
+    final Directory second = temp.createTempSync('second-');
+    final Link alias = Link(p.join(temp.path, 'mount'))..createSync(first.path);
+    for (final Directory dir in <Directory>[first, second]) {
+      _touch(p.join(dir.path, 'movie.mkv'));
+      _touch(p.join(dir.path, 'movie.srt'));
+    }
+    final String uid = await admit(p.join(alias.path, 'movie.mkv'));
+    final VideoArchiveResult result = await archiveVideoBooks(
+      database: db,
+      bookUids: <String>[uid],
+      localFileHooks: LocalVideoFileDeleteHooks(
+        beforeDelete: (_) async => alias.updateSync(second.path),
+      ),
+    );
+    expect(alias.resolveSymbolicLinksSync(), second.resolveSymbolicLinksSync());
+    expect(result.filesRemain, <String>[uid]);
+    for (final Directory dir in <Directory>[first, second]) {
+      expect(File(p.join(dir.path, 'movie.mkv')).existsSync(), isTrue);
+      expect(File(p.join(dir.path, 'movie.srt')).existsSync(), isTrue);
+    }
+  });
+
   test('BUG-6384：同一普通视频经真实路径与符号链接入库，归档一条不删另一条还在用的文件', () async {
     final String realPath = _touch(p.join(temp.path, 'lib', 'Movie.mkv')).path;
     final String aliasDir = p.join(temp.path, 'alias');

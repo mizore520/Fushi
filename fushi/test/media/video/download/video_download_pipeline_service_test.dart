@@ -4633,6 +4633,34 @@ void main() {
       return file;
     }
 
+    test('BUG-6403 库侧整单对账：同名新文件和另一封装在用的外挂都留下', () async {
+      await seedDownloadedJob(<String, String>{'Show.S01E01.mkv': 'mine'});
+      expect(
+        (await runUntilSettled()).lifecycle,
+        VideoDownloadJobLifecycle.completed,
+      );
+      final FushiDatabase db = environment.database;
+      final File sub = await seedSubtitle(
+        owner: jobId,
+        fileId: (await db.getVideoDownloadJobFiles(jobId)).single.id,
+        relative: e01.replaceAll('.mkv', '.ja.srt'),
+        status: VideoDownloadJobSubtitleStatus.placed,
+      );
+      final File movie = File(inLibrary(e01));
+      await movie.delete();
+      await db.deleteVideoBook((await db.allVideoBooks()).single.bookUid);
+      await seedLibraryEpisode(e01.replaceAll('.mkv', '.mp4'), 'other');
+      await movie.writeAsString('new');
+      await reconcileVideoDownloadJobsAfterLocalDelete(
+        database: db,
+        deletedPaths: <String>{movie.path},
+        pipeline: environment.service,
+      );
+      expect(await db.getVideoDownloadJob(jobId), isNull);
+      expect(await movie.readAsString(), 'new');
+      expect(await sub.exists(), isTrue);
+    });
+
     test('整季包里删掉的一集原位又有了新文件（没有任务记着它）：删整季包不带走新文件与字幕', () async {
       final Map<int, VideoDownloadJobFileRow> rows = await seedPackWithoutE02();
       expect(rows[2]!.status, VideoDownloadJobFileStatus.skipped);

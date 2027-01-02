@@ -709,6 +709,30 @@ void main() {
           ),
         );
 
+    test('BUG-6403 盘符根断开：保住同类型原盘和直接入库的码流', () async {
+      final String missingRoot = <String>[
+        for (int i = 90; i >= 65; i--) '${String.fromCharCode(i)}:/',
+      ].firstWhere((String root) => !Directory(root).existsSync());
+      final List<String> uids = await allUids();
+      await insertDiscTitle('video/offline', missingRoot);
+      final VideoArchiveResult result = await archiveVideoBooks(
+        database: db,
+        bookUids: uids,
+      );
+      expect(result.archived, isEmpty);
+      expect(result.inUse[uids.first]?.otherEntries, <String>['video/offline']);
+      // 只留下断开的标题，排除在线标题也能保护码流的干扰。
+      final VideoBookRepository repo = VideoBookRepository(db);
+      await repo.deleteVideoBooksAndReclaimAssets(uids, compactDatabase: false);
+      final String uid = await addVideo(stream('00011'));
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>[uid],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+      );
+      expect(File(stream('00011')).existsSync(), isTrue);
+    }, skip: !Platform.isWindows);
+
     test('盘根目录名与类型相同：按还在用处理，说清是谁；不把它拉进归档计划', () async {
       await insertDiscTitle('video/z-bd', p.join(mount, 'Movie', 'BD'));
       final List<String> uids = <String>[

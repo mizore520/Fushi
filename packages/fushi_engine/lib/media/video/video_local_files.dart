@@ -8,11 +8,8 @@
 /// 之所以要按磁盘实况扫而不能只看 DB：`subtitleSource` 只记当前选中那一条，同一
 /// 集旁边往往还躺着别的语言/格式版本，只删选中那条等于留一地孤儿。
 ///
-/// 路径同一性一律走 [platformPathKey]（绝对化 + Windows 折大小写），**不用**
-/// `normalizeVideoPath`：后者不绝对化也不折大小写，Windows 上 `D:\a\b.mkv` 与
-/// `d:\a\b.mkv` 会被判成两个文件，「仍被引用」的护栏就会漏命中、把用户还在用的
-/// 文件删掉。`normalizeVideoPath` 的语义已固化进 `externalVideoBookUid` 派生的
-/// uid，不能改，也不该被借来当删除判据。
+/// [platformPathKey] 比较路径文本，[RealPathResolver] 识别目录链接与映射盘。
+/// 已断开的在库引用按名字保守匹配，删除和归档共用 [VideoFileUsage]。
 library;
 
 import 'dart:io';
@@ -21,6 +18,8 @@ import 'package:fushi_core/fushi_core.dart'
     show
         copyFileToDisk,
         LocalFileDeleteReport,
+        PathIdentityKind,
+        ResolvedPathIdentity,
         RootedPath,
         StorageRootId,
         StoredPath,
@@ -39,9 +38,13 @@ import 'package:fushi_core/fushi_core.dart'
         rootRegistry;
 import 'package:path/path.dart' as p;
 
-import 'package:fushi_engine/media/media_extensions.dart' show kVideoExtensions;
+import 'package:fushi_engine/media/media_extensions.dart'
+    show isVideoMediaPath, kVideoExtensions;
 import 'package:fushi_engine/media/video/bluray/bluray_source.dart'
     show blurayDiscRootForPlaylistPath, isBlurayPlaylistPath;
+import 'package:fushi_engine/media/video/disc/disc_format.dart'
+    show discMemberBackingFilePath;
+import 'package:fushi_engine/media/video/disc/disc_streams.dart';
 import 'package:fushi_engine/media/video/dvd/dvd_angle.dart'
     show dvdTitleAnglePath, parseDvdTitleAnglePath;
 import 'package:fushi_engine/media/video/dvd/dvd_disc.dart' show isDvdTitlePath;
@@ -50,9 +53,13 @@ import 'package:fushi_engine/media/video/dvd/dvd_title_path.dart'
 import 'package:fushi_engine/foundation/engine_paths.dart' show enginePaths;
 import 'package:fushi_engine/foundation/storage_area.dart'
     show EngineStorageArea;
+import 'package:fushi_engine/storage/real_path_resolver.dart';
 import 'package:fushi_engine/sync/ttu_filename.dart' show sanitizeTtuFilename;
 import 'package:fushi_engine/media/video/video_sidecar.dart'
-    show listSidecarSubtitles;
+    show
+        isSidecarSubtitleSuffix,
+        listSidecarSubtitles,
+        sidecarSubtitleOwnerStem;
 
 /// 删除本机原件的前后挂钩，由上层（`video_library_delete.dart`）接线。
 ///
@@ -260,16 +267,18 @@ bool videoBookHasLocalFiles(VideoBookRow row) => localVideoFileCandidates(
   playlistJson: row.playlistJson,
 ).isNotEmpty;
 
-/// 纯函数：[rows] 引用的全部本地文件路径（按 [platformPathKey] 归一），用作删除
-/// 护栏——出现在这个集合里的文件仍被库里某一行引用，绝不删。
-Set<String> referencedLocalVideoPaths(Iterable<VideoBookRow> rows) => <String>{
-  for (final VideoBookRow row in rows)
-    for (final String path in localVideoFileCandidates(
-      videoPath: rootRegistry.localPathOrEmpty(row.videoPath),
-      playlistJson: row.playlistJson,
-    ))
-      platformPathKey(path),
-};
+/// 幸存行的引用要包含原盘标题和受管副本，即使它们自己不能作为删除候选。
+Iterable<String> _videoPaths(Iterable<VideoBookRow> rows) sync* {
+  for (final VideoBookRow row in rows) {
+    yield* <String>[
+      rootRegistry.localPathOrEmpty(row.videoPath),
+      ...playlistEntryPaths(row.playlistJson),
+    ].where(isLocalVideoFilePath);
+  }
+}
+
+Set<String> referencedLocalVideoPaths(Iterable<VideoBookRow> rows) =>
+    _videoPaths(rows).map(platformPathKey).toSet();
 
 /// 删除 [candidates] 中真实存在、且不在 [stillReferenced]（[platformPathKey] 归一
 /// 的路径集）里的文件；逐条结果原样回传，失败不吞。
@@ -284,21 +293,167 @@ Future<LocalFileDeleteReport> deleteLocalVideoFiles({
   required Set<String> stillReferenced,
   void Function(int done)? onCandidateDone,
   bool clearReadOnly = false,
-}) async {
-  final List<String> all = candidates.toList(growable: false);
-  final List<String> deletable = <String>[
-    for (final String path in all)
-      if (!stillReferenced.contains(platformPathKey(path))) path,
-  ];
-  final int skipped = all.length - deletable.length;
-  if (skipped > 0) onCandidateDone?.call(skipped);
-  return deleteLocalFiles(
-    deletable,
-    clearReadOnly: clearReadOnly,
-    onPathDone: onCandidateDone == null
-        ? null
-        : (int done) => onCandidateDone(skipped + done),
-  );
+}) => VideoFileUsage(stillReferenced).deleteLocalVideoFiles(
+  candidates: candidates,
+  onCandidateDone: onCandidateDone,
+  clearReadOnly: clearReadOnly,
+);
+
+/// 一次读库对应一份真实路径快照。先筛视频，再从留下的删除候选派生字幕，
+/// 两轮共用同一份索引。挂钩后重新读库时也要换一份快照。
+class VideoFileUsage {
+  VideoFileUsage(
+    Iterable<String> references, {
+    RealPathResolver? resolver,
+    Map<String, ResolvedPathIdentity>? announced,
+  }) : resolver = resolver ?? RealPathResolver(),
+       _announced = announced {
+    for (final String path in references) {
+      _paths[platformPathKey(path)] = path;
+      if (discUnitForMemberPath(path) case final DiscUnit disc) {
+        _titles.add(disc);
+        final String backing = discMemberBackingFilePath(path);
+        _paths[platformPathKey(backing)] = backing;
+      }
+    }
+  }
+
+  final RealPathResolver resolver;
+  final Map<String, ResolvedPathIdentity>? _announced;
+  // 比较时用平台键，问文件系统时保留原始拼写。
+  final Map<String, String> _paths = <String, String>{};
+  final Set<DiscUnit> _titles = <DiscUnit>{};
+  final Set<String> _realFiles = <String>{};
+  final Set<String> _offlineFiles = <String>{};
+  final Set<String> _discs = <String>{};
+  final Set<String> _offlineDiscs = <String>{};
+  late final Future<void> _ready = _index();
+
+  Future<void> _index() async {
+    await resolver.resolveAll(<String>[
+      ..._paths.values,
+      for (final DiscUnit disc in _titles) disc.rootPath,
+    ]);
+    for (final String path in _paths.values) {
+      final ResolvedPathIdentity id = resolver.identityOf(path)!;
+      if (id.key != null) {
+        _realFiles.add(id.key!);
+      } else if (id.kind == PathIdentityKind.unresolvable) {
+        _offlineFiles.add(mediaFileNameKey(path));
+      }
+    }
+    for (final DiscUnit disc in _titles) {
+      _discs.add(discUnitKey(disc));
+      final ResolvedPathIdentity id = await resolveDiscUnitRealKey(
+        disc,
+        resolver,
+      );
+      if (id.key != null) {
+        _discs.add(id.key!);
+      } else if (id.kind == PathIdentityKind.unresolvable) {
+        _offlineDiscs.add(discUnitNameKey(disc));
+      }
+    }
+  }
+
+  /// 把即将通知下载器的候选固定下来。复核时文本和真实位置都要相同，
+  /// 防止等挂钩时目录链接改指向，或者目录中多出新文件。
+  Map<String, ResolvedPathIdentity> identitiesOf(Iterable<String> candidates) =>
+      <String, ResolvedPathIdentity>{
+        for (final String path in candidates)
+          platformPathKey(path): resolver.identityOf(path)!,
+      };
+
+  Future<bool> _protected(String path) async {
+    final String key = platformPathKey(path);
+    final ResolvedPathIdentity id = resolver.identityOf(path)!;
+    if (_paths.containsKey(key) ||
+        (_announced != null && _announced[key] != id) ||
+        id.kind == PathIdentityKind.unresolvable ||
+        _realFiles.contains(id.key)) {
+      return true;
+    }
+    // 链接和目标的末级名可能不同。码流还可能由一条只记录了标题的库行使用。
+    for (final String name in <String>{path, ?id.key}) {
+      if (_offlineFiles.isNotEmpty &&
+          fileNameKeysForRemoval(name).any(_offlineFiles.contains)) {
+        return true;
+      }
+      if (_titles.isEmpty) continue;
+      final DiscUnit? disc = discUnitForStreamFilePath(name);
+      if (disc == null) continue;
+      if (_discs.contains(discUnitKey(disc)) ||
+          discNameKeysForRemoval(disc).any(_offlineDiscs.contains)) {
+        return true;
+      }
+      if (name == path) {
+        final ResolvedPathIdentity root = await resolveDiscUnitRealKey(
+          disc,
+          resolver,
+        );
+        if (root.kind == PathIdentityKind.unresolvable ||
+            _discs.contains(root.key)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  Future<List<String>> deletable(Iterable<String> paths) async {
+    final List<String> batch = paths.toList(growable: false);
+    if (batch.isEmpty) return batch;
+    await _ready;
+    await resolver.resolveAll(batch);
+    return <String>[
+      for (final String path in batch)
+        if (!await _protected(path)) path,
+    ];
+  }
+
+  /// 任务清理发生在视频删除之后。此时同目录剩下的视频也会自动加载字幕，
+  /// 即使没有条目显式选中它。目录列不出来时保留字幕。
+  Future<List<String>> deletableAttachments(Iterable<String> paths) async {
+    final Map<String, List<String>?> owners = <String, List<String>?>{};
+    final List<String> result = <String>[];
+    for (final String path in await deletable(paths)) {
+      if (isSidecarSubtitleSuffix(p.extension(path))) {
+        final String dir = p.dirname(path);
+        if (!owners.containsKey(dir)) {
+          final List<String>? names = await _listFileNames(dir);
+          owners[dir] = names
+              ?.where(isVideoMediaPath)
+              .map(p.basenameWithoutExtension)
+              .toList();
+        }
+        final List<String>? stems = owners[dir];
+        if (stems == null ||
+            sidecarSubtitleOwnerStem(p.basename(path), stems) != null) {
+          continue;
+        }
+      }
+      result.add(path);
+    }
+    return result;
+  }
+
+  Future<LocalFileDeleteReport> deleteLocalVideoFiles({
+    required Iterable<String> candidates,
+    void Function(int done)? onCandidateDone,
+    bool clearReadOnly = false,
+  }) async {
+    final List<String> all = candidates.toList(growable: false);
+    final List<String> files = await deletable(all);
+    final int skipped = all.length - files.length;
+    if (skipped > 0) onCandidateDone?.call(skipped);
+    return deleteLocalFiles(
+      files,
+      clearReadOnly: clearReadOnly,
+      onPathDone: onCandidateDone == null
+          ? null
+          : (int done) => onCandidateDone(skipped + done),
+    );
+  }
 }
 
 /// 是否还有同主干、同样能自动匹配这批外挂的邻居。字幕匹配忽略大小写，
@@ -371,7 +526,7 @@ Future<List<String>> localVideoSidecarSubtitleCandidates(
   for (final String videoPath in batch) {
     final String dir = p.dirname(videoPath);
     final List<String> dirFileNames = dirFilesByKey[platformPathKey(dir)] ??=
-        await _listFileNames(dir);
+        await _listFileNames(dir) ?? const <String>[];
     if (dirFileNames.isNotEmpty) {
       for (final String name in sidecarSubtitlesForDeletedVideo(
         videoFileName: p.basename(videoPath),
@@ -388,20 +543,17 @@ Future<List<String>> localVideoSidecarSubtitleCandidates(
   return out;
 }
 
-/// 列出 [dir] 下的文件名（不跟随符号链接）；目录不存在 / 读不动一律空表——收集
-/// 候选失败只该少删文件，不该让「视频行已删」这个既成事实翻车。
-Future<List<String>> _listFileNames(String dir) async {
-  final Directory directory = Directory(dir);
+/// 不跟随符号链接。目录不存在或读不动返回 null，调用方不删除相关字幕。
+Future<List<String>?> _listFileNames(String dir) async {
   try {
-    if (!await directory.exists()) return const <String>[];
     return <String>[
-      await for (final FileSystemEntity entity in directory.list(
-        followLinks: false,
-      ))
+      await for (final FileSystemEntity entity in Directory(
+        dir,
+      ).list(followLinks: false))
         if (entity is File) p.basename(entity.path),
     ];
   } on FileSystemException {
-    return const <String>[];
+    return null;
   }
 }
 
@@ -434,19 +586,38 @@ class VideoLibraryFileReferences {
   final List<VideoBookRow> library;
   final Map<String, VideoPlaybackSettingsRow> settings;
 
-  /// 不许删的文件（[platformPathKey]）。删行后所有幸存行都受保护；归档不删行，因此要排除
-  /// 本批目标 [archiving] 以及早已归档的条目。
+  /// 删行后所有幸存行都受保护。归档不删行，须排除本批目标和早已归档的条目。
+  List<VideoBookRow> _survivors(Set<String>? archiving) => <VideoBookRow>[
+    for (final VideoBookRow row in library)
+      if (archiving == null ||
+          (row.archivedAt == null && !archiving.contains(row.bookUid)))
+        row,
+  ];
+
   Set<String> protectedLocalPaths({Set<String>? archiving}) {
-    final List<VideoBookRow> survivors = <VideoBookRow>[
-      for (final VideoBookRow row in library)
-        if (archiving == null ||
-            (row.archivedAt == null && !archiving.contains(row.bookUid)))
-          row,
-    ];
+    final List<VideoBookRow> survivors = _survivors(archiving);
     return <String>{
       ...referencedLocalVideoPaths(survivors),
       ...referencedLocalSubtitlePaths(survivors, settings),
     };
+  }
+
+  VideoFileUsage fileUsage({
+    Set<String>? archiving,
+    RealPathResolver? resolver,
+    Iterable<String> additionalPaths = const <String>[],
+    Map<String, ResolvedPathIdentity>? announced,
+  }) {
+    final List<VideoBookRow> survivors = _survivors(archiving);
+    return VideoFileUsage(
+      <String>[
+        ...additionalPaths,
+        ..._videoPaths(survivors),
+        ...referencedLocalSubtitlePaths(survivors, settings),
+      ],
+      resolver: resolver,
+      announced: announced,
+    );
   }
 }
 

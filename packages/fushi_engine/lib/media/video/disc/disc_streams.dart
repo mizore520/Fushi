@@ -38,9 +38,16 @@ Future<ResolvedPathIdentity> resolveDiscUnitRealKey(
 }
 
 /// 盘的名字键：盘根目录名 + 类型。盘的真实位置解析不了时，靠它判断「有没有可能就是要删的
-/// 那张」。盘直接躺在盘符 / 共享根下的没有名字，只与同样没有名字的盘相等。
+/// 那张」。盘直接躺在盘符 / 共享根下的没有名字，只知道类型。
 String discUnitNameKey(DiscUnit unit) =>
     '${unit.isDvd ? 'dvd' : 'bd'}|${pathLeafName(unit.rootPath)}';
+
+/// 只有候选一侧补无名键。断开的盘符根可能映射到任意同类型目录，但两个已知
+/// 名字的盘仍须同名才匹配。ISO 自己就有文件名，不会是断开的目录根。
+Iterable<String> discNameKeysForRemoval(DiscUnit disc) sync* {
+  yield discUnitNameKey(disc);
+  if (!isDiscImagePath(disc.rootPath)) yield disc.isDvd ? 'dvd|' : 'bd|';
+}
 
 /// 文件的名字键，用途同 [discUnitNameKey]：普通文件是末级名；盘的码流每张盘都叫
 /// `00001.m2ts` 之类，要连盘的名字一起比。
@@ -49,6 +56,20 @@ String mediaFileNameKey(String path) {
   return disc == null
       ? pathLeafName(path)
       : '${discUnitNameKey(disc)}|${pathLeafName(path)}';
+}
+
+/// 码流在断开的盘符根下时仍能比较片段名。直接映射 STREAM 目录则只剩文件名。
+Iterable<String> fileNameKeysForRemoval(String path) sync* {
+  final String name = pathLeafName(path);
+  final DiscUnit? disc = discUnitForStreamFilePath(path);
+  if (disc == null) {
+    yield name;
+    return;
+  }
+  for (final String key in discNameKeysForRemoval(disc)) {
+    yield '$key|$name';
+  }
+  if (!isDiscImagePath(path)) yield name;
 }
 
 /// 原盘标题成员路径 [memberPath] 所在的盘；不是原盘标题返回 null。

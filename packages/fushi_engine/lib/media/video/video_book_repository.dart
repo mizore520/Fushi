@@ -1262,34 +1262,31 @@ class VideoBookRepository {
         );
       }
       if (deletesLocalFiles) {
-        final Set<String> stillReferenced = (await readFileReferences())
-            .protectedLocalPaths();
-        final List<String> videoCandidates = <String>[
+        final VideoFileUsage first = (await readFileReferences()).fileUsage();
+        final List<String> videos = await first.deletable(<String>[
           for (final snapshot in deleted)
-            for (final String path in localVideoFileCandidates(
+            ...localVideoFileCandidates(
               videoPath: snapshot.videoPath,
               playlistJson: snapshot.playlistJson,
-            ))
-              if (!stillReferenced.contains(platformPathKey(path))) path,
-        ];
-        // 视频旁的外挂字幕跟着视频走（BUG-2565）：勾了「同时删除本地文件」却把
-        // `<同名>.ja.srt` 留在用户目录里，下次扫描/导入同一目录还会被当成孤儿
-        // 字幕认领。候选只从**已过护栏、确定要删**的视频文件派生——视频本身被
-        // 护栏挡下（还有别的行引用同一文件）时，它的字幕当然也一条都不碰。
+            ),
+        ]);
+        // 只有真正要删的视频才带走旁边的字幕（BUG-2565、BUG-6403）。
         final List<String> candidates = <String>[
-          ...videoCandidates,
-          for (final String path in await localVideoSidecarSubtitleCandidates(
-            videoCandidates,
-            onVideoDone: onReclaimProgress == null
-                ? null
-                : (int done) => report(
-                    reclaimSteps + scaled(done, videoCandidates.length),
-                  ),
-          ))
-            if (!stillReferenced.contains(platformPathKey(path))) path,
+          ...videos,
+          ...await first.deletable(
+            await localVideoSidecarSubtitleCandidates(
+              videos,
+              onVideoDone: onReclaimProgress == null
+                  ? null
+                  : (int done) =>
+                        report(reclaimSteps + scaled(done, videos.length)),
+            ),
+          ),
         ];
         report(reclaimSteps + n);
         if (candidates.isNotEmpty) {
+          final Map<String, ResolvedPathIdentity> announced = first
+              .identitiesOf(candidates);
           await _db.flushCommitsToDisk();
           // 先让引用方放手，再销毁实体：还在做种的文件必须先在下载后端标 skip，
           // 否则文件一消失，libtorrent / qB 下一次校验就把整个种子停掉。
@@ -1297,10 +1294,18 @@ class VideoBookRepository {
             'beforeDelete',
             () => localFileHooks?.beforeDelete?.call(candidates),
           );
-          final LocalFileDeleteReport deleteReport =
-              await deleteLocalVideoFiles(
-                candidates: candidates,
-                stillReferenced: stillReferenced,
+          // 等待下载器时可能又有条目入库，或挂载点换了目标。先复核视频，
+          // 再重新认领字幕，且只删挂钩见过、仍指向原来位置的文件。
+          final VideoFileUsage current = (await readFileReferences()).fileUsage(
+            announced: announced,
+          );
+          final List<String> remaining = await current.deletable(videos);
+          final LocalFileDeleteReport deleteReport = await current
+              .deleteLocalVideoFiles(
+                candidates: <String>[
+                  ...remaining,
+                  ...await localVideoSidecarSubtitleCandidates(remaining),
+                ],
                 onCandidateDone: onReclaimProgress == null
                     ? null
                     : (int done) => report(

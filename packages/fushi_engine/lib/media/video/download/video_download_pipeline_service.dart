@@ -2394,6 +2394,7 @@ class VideoDownloadPipelineService
     String jobId, {
     required bool deleteFiles,
     bool deleteBackendPayload = true,
+    Set<String>? libraryDeletedKeys,
   }) => downloadJobWrites.runReentrant(
     jobId,
     () => _withJobHandoff(
@@ -2401,7 +2402,9 @@ class VideoDownloadPipelineService
       () => _deleteAfterHandoff(
         jobId,
         deleteFiles: deleteFiles,
-        deleteBackendPayload: deleteBackendPayload,
+        deleteBackendPayload:
+            deleteBackendPayload && libraryDeletedKeys == null,
+        libraryDeletedKeys: libraryDeletedKeys,
       ),
     ),
   );
@@ -2410,6 +2413,7 @@ class VideoDownloadPipelineService
     String jobId, {
     required bool deleteFiles,
     required bool deleteBackendPayload,
+    required Set<String>? libraryDeletedKeys,
   }) async {
     _failEarlyImportRequest(
       jobId,
@@ -2508,6 +2512,7 @@ class VideoDownloadPipelineService
       await deletePersistedVideoDownloadJob(
         database: database,
         job: job,
+        libraryDeletedKeys: libraryDeletedKeys,
         deleteFiles: deleteFiles,
         pathMappings: pathMappings,
         backendTorrent: backendTorrent,

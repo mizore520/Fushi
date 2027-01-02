@@ -333,17 +333,38 @@ void main() {
       expect(a.existsSync(), isTrue);
     });
 
+    test('BUG-6403 直接删除也识别目录链接，跳过的文件计入进度', () async {
+      final Directory real = tmp.createTempSync('real-');
+      final Link alias = Link(p.join(tmp.path, 'alias'))..createSync(real.path);
+      final File shared = File(p.join(real.path, 'shared.mkv'))..createSync();
+      final File own = File(p.join(tmp.path, 'shared.mkv'))..createSync();
+      final List<int> progress = <int>[];
+      final LocalFileDeleteReport report = await deleteLocalVideoFiles(
+        candidates: <String>[shared.path, own.path],
+        stillReferenced: <String>{
+          platformPathKey(p.join(alias.path, 'shared.mkv')),
+        },
+        onCandidateDone: progress.add,
+      );
+      expect(report.removed, <String>[own.path]);
+      expect(shared.existsSync(), isTrue);
+      expect(progress, <int>[1, 2]);
+    });
+
     test('护栏比对折大小写：Windows 上大小写不同仍是同一个文件', () async {
       // 这正是 normalizeVideoPath 当判据时漏掉的那一格：它不折大小写，
       // `D:\a\b.mkv` 与 `d:\a\b.mkv` 被判成两个文件，护栏漏命中就删掉了用户
       // 还在用的那一份。
       final File a = File(p.join(tmp.path, 'Case.mkv'))..writeAsStringSync('a');
+      // 只改文件名，保留可访问的父目录，避免在区分大小写的平台上模拟出断盘。
+      final String flipped = p.join(tmp.path, _swapCase(p.basename(a.path)));
+      final bool sameFile = File(flipped).existsSync();
       final LocalFileDeleteReport report = await deleteLocalVideoFiles(
         candidates: <String>[a.path],
-        stillReferenced: <String>{platformPathKey(_swapCase(a.path))},
+        stillReferenced: <String>{platformPathKey(flipped)},
       );
-      if (Platform.isWindows) {
-        expect(report.removed, isEmpty, reason: 'Windows 上大小写不同 = 同一个文件');
+      if (sameFile) {
+        expect(report.removed, isEmpty);
         expect(a.existsSync(), isTrue);
       } else {
         expect(report.removedSet, <String>{

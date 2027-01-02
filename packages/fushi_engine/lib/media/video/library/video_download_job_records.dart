@@ -40,10 +40,12 @@ abstract interface class VideoDownloadJobController {
   Future<bool> skipBackendFile(VideoDownloadJobRow job, int fileIndex);
 
   /// 删任务；[deleteBackendPayload] 为 false 时只摘种子、不让引擎删数据。
+  /// 库侧对账传入 [libraryDeletedKeys]，只清尚未删过、且无人再用的附件。
   Future<void> deleteJob(
     String jobId, {
     required bool deleteFiles,
     bool deleteBackendPayload = true,
+    Set<String>? libraryDeletedKeys,
   });
 
   /// 摘掉已完成、但来源已被删除的种子。返回摘掉的条数。
@@ -225,12 +227,16 @@ bool hasUserVideoDownloadFileSelection(
 /// [backendTorrent] 是调用方对后端种子做了什么（见 [VideoDownloadBackendTorrentFate]）：
 /// 没有管线可问后端的入口传 retained。任务行记着种子、种子又没摘掉时，任务行删完后
 /// 随 [VideoDownloadJobDeleteIncomplete] 报出来。
+///
+/// [libraryDeletedKeys] 非空值表示从视频库发起的自动对账，集合中的位置已删过。
+/// 此时只清理剩余附件，不反向删除库行。
 Future<void> deletePersistedVideoDownloadJob({
   required FushiDatabase database,
   required VideoDownloadJobRow job,
   required bool deleteFiles,
   required Iterable<VideoDownloadPathMapping> pathMappings,
   required VideoDownloadBackendTorrentFate backendTorrent,
+  Set<String>? libraryDeletedKeys,
 }) async {
   final List<String> undeleted = <String>[];
   if (deleteFiles) {
@@ -311,8 +317,21 @@ Future<void> deletePersistedVideoDownloadJob({
       database,
       job.jobId,
     );
+    final VideoBookRepository repository = VideoBookRepository(database);
+    // 库侧对账的文件清单还包含刚删过的位置，以及库侧因共享而留下的字幕。
+    // 不能按任务清单再删一遍。任务面板主动删除仍按原来的归属规则处理。
+    final Iterable<String> removable = libraryDeletedKeys == null
+        ? managedPaths
+        : await (await repository.readFileReferences())
+              .fileUsage(
+                additionalPaths: <String>{
+                  ...othersPaths,
+                  ...libraryDeletedKeys,
+                },
+              )
+              .deletableAttachments(managedPaths);
     final Set<String> removedPaths = <String>{};
-    for (final String path in managedPaths) {
+    for (final String path in removable) {
       if (othersPaths.contains(platformPathKey(path))) continue;
       try {
         final FileSystemEntityType type = await FileSystemEntity.type(
@@ -344,11 +363,13 @@ Future<void> deletePersistedVideoDownloadJob({
     final Set<String> removedNormalized = removedPaths
         .map(normalizeVideoPath)
         .toSet();
-    final VideoBookRepository repository = VideoBookRepository(database);
     // 原盘标题（BUG-4245）按它背后的真实文件判：蓝光就是 `.mpls` 本身，DVD 是盘的
     // `VIDEO_TS.IFO`（镜像是 `.iso`）——DVD title 路径是虚拟的，从不在删除清单里。
+    final List<VideoBookRow> books = libraryDeletedKeys == null
+        ? await repository.listAll()
+        : const <VideoBookRow>[];
     final List<String> deletedBookUids = <String>[
-      for (final VideoBookRow book in await repository.listAll())
+      for (final VideoBookRow book in books)
         if (removedNormalized.contains(
               normalizeVideoPath(rootRegistry.localPathOrEmpty(book.videoPath)),
             ) ||
@@ -673,6 +694,7 @@ Future<void> reconcileVideoDownloadJobsAfterLocalDelete({
             job.jobId,
             deleteFiles: !keepOtherFiles,
             deleteBackendPayload: false,
+            libraryDeletedKeys: deletedKeys,
           );
         } else {
           // 没有流水线 = 拿不到核对过身份的后端绑定：只按同机视角解释任务的
@@ -682,6 +704,7 @@ Future<void> reconcileVideoDownloadJobsAfterLocalDelete({
             database: database,
             job: job,
             deleteFiles: !keepOtherFiles,
+            libraryDeletedKeys: deletedKeys,
             pathMappings: const <VideoDownloadPathMapping>[],
             backendTorrent: kVideoDownloadNoPipelineTorrentFate,
           );

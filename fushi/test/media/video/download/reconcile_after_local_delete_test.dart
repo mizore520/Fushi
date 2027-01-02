@@ -79,12 +79,17 @@ void main() {
     );
   }
 
-  Future<void> insertVideo(String uid, String path) =>
+  Future<void> insertVideo(String uid, String path, {String? subtitle}) =>
       repo.database.upsertVideoBook(
         VideoBooksCompanion.insert(
           bookUid: uid,
           title: uid,
           videoPath: rootRegistry.toStored(path),
+          subtitleSource: subtitle == null
+              ? const Value.absent()
+              : Value(
+                  StoredSubtitleSource.file(rootRegistry.toStored(subtitle)),
+                ),
         ),
       );
 
@@ -483,6 +488,125 @@ void main() {
   });
 
   group('VideoBookRepository.deleteVideoBooksAndReclaimAssets', () {
+    for (final bool offline in <bool>[false, true]) {
+      final String state = offline ? '断开' : '在线';
+      test('BUG-6403 目录链接$state：只通知和删除独占的文件', () async {
+        final Directory source = tmp.createTempSync('media-');
+        final Link alias = Link(p.join(tmp.path, 'mount'))
+          ..createSync(source.path);
+        final Directory media = offline
+            ? source.renameSync(p.join(tmp.path, 'away'))
+            : source;
+        final File shared = File(p.join(media.path, 'a.mkv'))..createSync();
+        final File sidecar = File(p.join(media.path, 'a.ja.srt'))..createSync();
+        final File own = touch('b.mkv');
+        final File selected = touch('b.srt');
+        final File otherSub = File(p.join(media.path, 'b.srt'))..createSync();
+        await insertVideo('video/a', shared.path);
+        await insertVideo('video/b', own.path);
+        await insertVideo(
+          'video/keep',
+          p.join(alias.path, 'a.mkv'),
+          subtitle: p.join(alias.path, 'b.srt'),
+        );
+        List<String>? prepared;
+        Set<String>? removed;
+        await repo.deleteVideoBooksAndReclaimAssets(
+          <String>['video/a', 'video/b'],
+          deleteLocalFiles: true,
+          compactDatabase: false,
+          localFileHooks: LocalVideoFileDeleteHooks(
+            beforeDelete: (List<String> paths) async => prepared = paths,
+            afterDelete: (LocalFileDeleteReport report) async =>
+                removed = report.removedSet,
+          ),
+        );
+        final Set<String> expected = <String>{
+          own.path,
+          if (!offline) selected.path,
+        };
+        expect(prepared, unorderedEquals(expected));
+        expect(removed, expected);
+        expect(shared.existsSync(), isTrue);
+        expect(sidecar.existsSync(), isTrue);
+        expect(otherSub.existsSync(), isTrue);
+        expect(selected.existsSync(), offline);
+        expect(own.existsSync(), isFalse);
+        expect(await repo.getByBookUid('video/keep'), isNotNull);
+      });
+    }
+
+    test('BUG-6403 等待下载器时播放列表新增别名引用，保住视频和未选中的外挂', () async {
+      final Directory media = tmp.createTempSync('media-');
+      final Link alias = Link(p.join(tmp.path, 'alias'))
+        ..createSync(media.path);
+      final File video = File(p.join(media.path, 'film.mkv'))..createSync();
+      final File sidecar = File(p.join(media.path, 'film.ja.srt'))
+        ..createSync();
+      await insertVideo('video/drop', video.path);
+      Set<String>? removed;
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/drop'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+        localFileHooks: LocalVideoFileDeleteHooks(
+          beforeDelete: (_) => db.upsertVideoBook(
+            VideoBooksCompanion.insert(
+              bookUid: 'video/new',
+              title: 'new',
+              videoPath: rootRegistry.toStored(touch('other.mkv').path),
+              playlistJson: Value(<StoredPlaylistEntry>[
+                StoredPlaylistEntry(
+                  title: 'film',
+                  path: rootRegistry.toStored(p.join(alias.path, 'film.mkv')),
+                ),
+              ]),
+            ),
+          ),
+          afterDelete: (LocalFileDeleteReport report) async =>
+              removed = report.removedSet,
+        ),
+      );
+      expect(await repo.getByBookUid('video/new'), isNotNull);
+      expect(removed, isEmpty);
+      expect(video.existsSync(), isTrue);
+      expect(sidecar.existsSync(), isTrue);
+    });
+
+    test('BUG-6403 下载任务自动清理也保留另一条目经目录链接选中的字幕', () async {
+      final Directory media = tmp.createTempSync('show-');
+      final Link alias = Link(p.join(tmp.path, 'alias'))
+        ..createSync(media.path);
+      final File video = File(p.join(media.path, 'film.mkv'))..createSync();
+      final File sub = File(p.join(media.path, 'film.ass'))..createSync();
+      await insertVideo('video/film', video.path);
+      await insertVideo(
+        'video/keep',
+        touch('alt.mkv').path,
+        subtitle: p.join(alias.path, 'film.ass'),
+      );
+      await insertJob('job', lifecycle: VideoDownloadJobLifecycle.completed);
+      await insertFile('job', video);
+      await insertFile('job', sub, index: 1, kind: 'other');
+      Set<String>? removed;
+      await repo.deleteVideoBooksAndReclaimAssets(
+        <String>['video/film'],
+        deleteLocalFiles: true,
+        compactDatabase: false,
+        localFileHooks: LocalVideoFileDeleteHooks(
+          afterDelete: (LocalFileDeleteReport report) async =>
+              removed = report.removedSet,
+        ),
+      );
+      expect(removed, <String>{video.path});
+      await reconcileVideoDownloadJobsAfterLocalDelete(
+        database: db,
+        deletedPaths: removed!,
+      );
+      expect(await db.getVideoDownloadJob('job'), isNull);
+      expect(sub.existsSync(), isTrue);
+    });
+
     test('deleteLocalFiles=true → 原件删掉并回调路径', () async {
       final File v = touch('movie.mkv');
       await insertVideo('video/movie', v.path);
