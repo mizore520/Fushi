@@ -5,7 +5,6 @@ import 'package:test/test.dart';
 
 import '../helpers/dart_decl_ast.dart';
 import '../helpers/source_corpus.dart';
-import '../helpers/source_guard.dart';
 
 /// TODO-049 wiring guard (source scan, sibling of reader_live_settings_guard).
 ///
