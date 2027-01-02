@@ -671,6 +671,13 @@ class _Job {
   /// ([_MemShort]).
   final Map<String, _MemShort> memShort = <String, _MemShort>{};
 
+  /// Node name -> the most units of a batch there, since a bigger one was
+  /// ended past its memory ceiling: what the batch took together says nothing
+  /// of its units, so they stay with the node in half the number. One that
+  /// goes past it alone is what took the memory: it stays away from there, and
+  /// the others are not held to this any more.
+  final Map<String, int> overCapUnits = <String, int>{};
+
   /// Unit id -> how long it has been stalled since it last started running
   /// ([kSchedStalledFor]), and when the last round saw it stalled.
   final Map<int, int> stalledUs = <int, int>{};
@@ -4719,15 +4726,25 @@ class SchedDaemon {
         for (final MapEntry<String, _MemShort> e in j.memShort.entries)
           if (_nowUs < e.value.untilUs) e.key: e.value.why,
       },
-      memShortUnits: <String, int>{
-        ...room.units,
-        for (final MapEntry<String, _MemShort> e in j.memShort.entries)
-          if (e.value.limit case final int limit when limit > 0)
-            e.key: switch (room.units[e.key]) {
-              final int r? when r < limit => r,
-              _ => limit,
-            },
-      },
+      memShortUnits:
+          <String, int>{
+            ...room.units,
+            for (final MapEntry<String, _MemShort> e in j.memShort.entries)
+              if (e.value.limit case final int limit when limit > 0)
+                e.key: switch (room.units[e.key]) {
+                  final int r? when r < limit => r,
+                  _ => limit,
+                },
+          }..addAll(<String, int>{
+            for (final MapEntry<String, int> e in j.overCapUnits.entries)
+              e.key: <int>[
+                e.value,
+                ?room.units[e.key],
+                if (j.memShort[e.key]?.limit case final int limit
+                    when limit > 0)
+                  limit,
+              ].reduce(math.min),
+          }),
       isolateHeavy: <String>{
         for (final e in j.memShort.entries)
           if (e.value.units > 0 && e.value.ordinaryUnits != null) e.key,
@@ -6265,6 +6282,7 @@ class SchedDaemon {
         // node could not give them the memory. They go elsewhere; what it
         // reached is now what the job's memory key needs here at least
         // (_pastCap), so past the node's limit it is not placed here again.
+        // More than one unit: in smaller batches (_Job.overCapUnits).
         _remoteFailed(
           t,
           n,
@@ -6545,6 +6563,7 @@ class SchedDaemon {
       return;
     }
     final int now = _nowUs;
+    final bool tooBig = overCapMb != null && t.units.length > 1;
     switch (kind) {
       // Leftovers that could not be ended hold the slot like another run:
       // that slot rests, the node's other slots and the units go on.
@@ -6670,7 +6689,14 @@ class SchedDaemon {
         } else {
           j.avoidOn(n.name, t.units, 'not run there: $said');
         }
+      case SchedRemoteFailureKind.other when tooBig:
+        // Half of the batch that ran: a smaller one may have been sent since.
+        j.overCapUnits[n.name] = math.min(
+          j.overCapUnits[n.name] ?? t.units.length,
+          schedHalfBatch(t.units.length),
+        );
       case SchedRemoteFailureKind.lacks || SchedRemoteFailureKind.other:
+        if (overCapMb != null) j.overCapUnits.remove(n.name);
         j.avoidOn(
           n.name,
           t.units,
@@ -6684,6 +6710,7 @@ class SchedDaemon {
     // end without a verdict it counts against that node for its units, so
     // one that keeps being killed there stops going there.
     final bool noFault =
+        tooBig ||
         kind == SchedRemoteFailureKind.busy ||
         kind == SchedRemoteFailureKind.taken ||
         kind == SchedRemoteFailureKind.leftovers ||
@@ -6740,7 +6767,8 @@ class SchedDaemon {
       _send(j, 'note', <String, Object?>{
         'text':
             '${n.name}: ${kind.name} ($message); '
-            '${t.units.length} unit(s) go elsewhere',
+            '${t.units.length} unit(s) '
+            '${tooBig ? 'go back, at most ${j.overCapUnits[n.name]} at a time there' : 'go elsewhere'}',
       });
     }
     _kick();
