@@ -4550,6 +4550,68 @@ void schedDaemonTests(SchedDaemonPart part) {
       );
     });
 
+    test('a batch ended past its memory ceiling goes back in halves to the '
+        'node, and only a unit that goes past it alone stays away: suites '
+        'one machine alone can run were "not run" for the size of their '
+        'batch', () async {
+      final _FakeRemote r1 = _FakeRemote('r1', slots: 1)..memTotalMb = 16384;
+      final SchedDaemon d = await startDaemon(
+        place: schedPlace,
+        remotes: <SchedRemote>[r1],
+      );
+      final SchedClient c = await connect();
+      await _until(() => d.debugWorld().nodes.last.healthy);
+
+      // The batch was too big, its units are not: all of them run there.
+      final List<SchedJobEvent> ev = collect(
+        c.submit(jobReq(4, localAllowed: false)),
+      );
+      await _until(() => r1.running.containsKey(0));
+      final int first = r1.batchSizes.last;
+      expect(first, greaterThanOrEqualTo(2), reason: 'the setup: a batch');
+      r1.finish(0, exitCode: 143, overCap: (capMb: 1000, seenMb: 1100));
+      int ran = 0;
+      while (ran < 4) {
+        final int batches = r1.batchSizes.length;
+        await _until(() => r1.running.containsKey(0));
+        expect(r1.batchSizes.last, lessThanOrEqualTo(first ~/ 2));
+        ran += r1.batchSizes.last;
+        r1.finish(0, exitCode: 0);
+        if (ran < 4) await _until(() => r1.batchSizes.length > batches);
+      }
+      await _until(() => ev.whereType<SchedJobDone>().isNotEmpty);
+
+      // One that goes past it alone: it is not sent there again, the others
+      // are, as many at a time as before.
+      r1.batchSizes.clear();
+      final List<SchedJobEvent> fat = collect(
+        c.submit(jobReq(4, localAllowed: false)),
+      );
+      do {
+        final int batches = r1.batchSizes.length;
+        await _until(
+          () => r1.batchSizes.length > batches || r1.running.containsKey(0),
+        );
+        await _until(() => r1.running.containsKey(0));
+        r1.finish(0, exitCode: 143, overCap: (capMb: 1000, seenMb: 1100));
+      } while (r1.batchSizes.last > 1);
+      final int halvings = r1.batchSizes.length;
+      await _until(() => r1.running.containsKey(0));
+      expect(r1.batchSizes.last, greaterThan(1), reason: '${r1.batchSizes}');
+      int rest = 0;
+      while (rest < 3) {
+        await _until(() => r1.running.containsKey(0));
+        rest += r1.batchSizes.last;
+        r1.finish(0, exitCode: 0);
+      }
+      await _until(() => fat.whereType<SchedJobDone>().isNotEmpty);
+      expect(
+        r1.batchSizes.skip(halvings).reduce((int a, int b) => a + b),
+        3,
+        reason: 'the one that took the memory is not sent again',
+      );
+    });
+
     test('what remote nodes measured is the machine\'s: a private daemon '
         '(its own state directory and journal) books by what the shared '
         'one measured, and the shared one by what it measures (review of '
